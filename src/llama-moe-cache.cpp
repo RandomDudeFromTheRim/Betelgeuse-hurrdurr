@@ -1112,6 +1112,22 @@ struct llama_moe_cache::impl {
                 continue;
             }
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
+            {
+                const char * pol = std::getenv("BEL_MOE_CACHE_POLICY");
+                const char * s3  = std::getenv("BEL_MOE_S3FIFO");
+                const bool enable_s3 = (pol && std::strcmp(pol, "s3fifo") == 0) || (s3 && std::atoi(s3) != 0);
+                if (enable_s3) {
+                    g.lru.use_s3fifo = true;
+                    const char * sq = std::getenv("BEL_MOE_SKEW_QUOTA");
+                    g.lru.use_skew_quota = !sq || std::atoi(sq) != 0;
+                    if (const char * sp = std::getenv("BEL_MOE_S3FIFO_SMALL_PCT"); sp && *sp) {
+                        g.lru.s3_small_pct = std::max(5, std::min(30, std::atoi(sp)));
+                    }
+                    g.lru.s3_reset_dynamic();
+                    LLAMA_LOG_INFO("%s: S3-FIFO dynamic cache enabled (small=%d%%, skew_quota=%d)\n",
+                        __func__, g.lru.s3_small_pct, (int) g.lru.use_skew_quota);
+                }
+            }
             if (model.arch == LLM_ARCH_NEMOCHONK) {
                 const char * seed_env = std::getenv("BEL_NEMO_PREFILL_SEED");
                 if (seed_env && std::atoi(seed_env) != 0) {
@@ -2800,6 +2816,15 @@ struct llama_moe_cache::impl {
                 stats_oracle.calls, stats_oracle.prefetched, stats_oracle.hits, prec, stats_oracle.bytes/1024.0/1024.0,
                 stats_oracle.cpu_us / stats_oracle.calls);
         }
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            const auto & lru = groups[ig].lru;
+            if (lru.use_s3fifo) {
+                LLAMA_LOG_INFO("llama_moe_cache: group %zu S3-FIFO (skew=%d): small=%d main=%d promotions=%llu ghost_hits=%llu small_evict=%llu main_evict=%llu\n",
+                    ig, (int) lru.use_skew_quota, lru.s3_count[0], lru.s3_count[1],
+                    (unsigned long long) lru.s3_promotions, (unsigned long long) lru.s3_ghost_hits,
+                    (unsigned long long) lru.s3_small_evict, (unsigned long long) lru.s3_main_evict);
+            }
+        }
         if (fixed_layout && backing_mode != cold_backing_mode::PIN) {
             if (backing_mode == cold_backing_mode::TIER1) {
                 LLAMA_LOG_INFO("llama_moe_cache: tier1: budget = %.2f MiB (%zu slots), hits = %zu, misses = %zu, evictions = %zu, admits = %zu, protected_hits = %zu, protected_slots = %zu\n",
@@ -2949,6 +2974,9 @@ struct llama_moe_cache::impl {
                         std::memcpy(layers[il].slot_map->data, g.canonical_slots[il].data(), ggml_nbytes(layers[il].slot_map));
                     }
                 }
+            }
+            if (g.lru.use_s3fifo) {
+                g.lru.s3_rebuild_from_key_of();
             }
         }
         for (size_t il = 0; il < layers.size() && il < snap.cpu_acc.size(); ++il) {

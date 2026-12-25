@@ -14,9 +14,40 @@ struct moe_cache_lru {
     static constexpr int   n_class       = 8;     // floor(log2(1/(1 - 2^(-1/crf_half_life)))) = 7
     static constexpr float crf_half_life = 128.0f; // tokens
 
+    int32_t n_layer  = 0;
     int32_t n_expert = 0;
     int32_t n_slots  = 0;
     int32_t empty    = 0; // slot of the experts that are not cached
+
+    // S3-FIFO + transient probation + skew-aware per-layer quotas (opt-in, generalized for all MoE models).
+    // Partitions dynamic slots [fixed, n_slots) into:
+    //   - small (10% probation FIFO): absorbs one-shot cold storms without evicting main
+    //   - main  (90% protected FIFO with 2-bit freq clock): holds proven hot experts
+    //   - ghost (CPU-only ring + O(1) presence bitmap): detects recurring experts and measures per-layer marginal utility
+    bool     use_s3fifo         = false;
+    bool     use_skew_quota     = true;
+    int32_t  s3_small_pct       = 10;   // percent of dynamic slots in probation queue
+    int32_t  s3_head[2]         = { -1, -1 }; // 0=small, 1=main
+    int32_t  s3_tail[2]         = { -1, -1 };
+    int32_t  s3_count[2]        = { 0, 0 };
+    std::vector<int32_t> s3_prev;
+    std::vector<int32_t> s3_next;
+    std::vector<int8_t>  s3_queue;      // -1=free/fixed, 0=small, 1=main
+    std::vector<uint8_t> s3_freq;       // 2-bit saturating hit counter [0..3]
+    std::vector<int32_t> s3_free;       // O(1) free dynamic slot stack
+    std::vector<int32_t> ghost_ring;    // FIFO ring of evicted keys from small
+    size_t               ghost_head = 0;
+    std::vector<uint8_t> ghost_present; // [n_layer * n_expert] exact O(1) ghost membership
+    // Skew-aware per-layer soft quotas inside main
+    std::vector<int32_t> layer_main_count;
+    std::vector<int32_t> layer_quota;
+    std::vector<float>   layer_ghost_ema;
+    std::vector<float>   layer_hit_ema;
+    uint64_t             s3_steps       = 0;
+    uint64_t             s3_promotions  = 0;
+    uint64_t             s3_ghost_hits  = 0;
+    uint64_t             s3_small_evict = 0;
+    uint64_t             s3_main_evict  = 0;
 
     std::vector<int32_t *> slot_map;
     std::vector<int32_t>   key_of;   // [n_slots] key of the expert in the slot, -1 if empty
@@ -48,8 +79,234 @@ struct moe_cache_lru {
     std::vector<int32_t>  misses;
     std::vector<uint64_t> token_zero;
 
+    void s3_reset_dynamic() {
+        const int32_t dyn_cap = std::max<int32_t>(0, n_slots - fixed);
+        s3_head[0] = s3_head[1] = -1;
+        s3_tail[0] = s3_tail[1] = -1;
+        s3_count[0] = s3_count[1] = 0;
+        s3_prev.assign(n_slots, -1);
+        s3_next.assign(n_slots, -1);
+        s3_queue.assign(n_slots, -1);
+        s3_freq.assign(n_slots, 0);
+        s3_free.clear();
+        s3_free.reserve(dyn_cap);
+        for (int32_t s = n_slots - 1; s >= fixed; --s) {
+            s3_free.push_back(s);
+        }
+        const size_t gcap = std::max<size_t>(1, (size_t) dyn_cap);
+        ghost_ring.assign(gcap, -1);
+        ghost_head = 0;
+        ghost_present.assign((size_t) n_layer * n_expert, 0);
+        layer_main_count.assign(n_layer, 0);
+        layer_ghost_ema.assign(n_layer, 0.0f);
+        layer_hit_ema.assign(n_layer, 0.0f);
+        const int32_t main_cap = std::max<int32_t>(1, dyn_cap - s3_small_cap());
+        const int32_t init_q = n_layer > 0 ? std::max<int32_t>(1, main_cap / n_layer) : main_cap;
+        layer_quota.assign(n_layer, init_q);
+        s3_steps = 0;
+    }
+
+    // Rebuild S3-FIFO queues from an already-populated key_of[] (e.g. after snapshot restore).
+    void s3_rebuild_from_key_of() {
+        s3_reset_dynamic();
+        s3_free.clear();
+        for (int32_t s = fixed; s < n_slots; ++s) {
+            const int32_t k = key_of[s];
+            if (k < 0) {
+                s3_free.push_back(s);
+            } else {
+                const int32_t kl = key_layer(k);
+                s3_freq[s] = crf[k] >= 2.0f ? 1 : 0;
+                if (crf[k] >= 1.5f) {
+                    s3_push_tail(s, 1);
+                    if (kl >= 0 && kl < n_layer) layer_main_count[kl]++;
+                } else {
+                    s3_push_tail(s, 0);
+                }
+            }
+        }
+        s3_rebalance_quotas();
+    }
+
+    int32_t s3_small_cap() const {
+        const int32_t dyn_cap = std::max<int32_t>(0, n_slots - fixed);
+        if (dyn_cap <= 2) return dyn_cap;
+        const int32_t pct_cap = (dyn_cap * s3_small_pct + 99) / 100;
+        return std::max<int32_t>(2, std::min<int32_t>(dyn_cap - 1, pct_cap));
+    }
+
+    void s3_unlink(int32_t s) {
+        const int8_t q = s3_queue[s];
+        if (q < 0) return;
+        const int32_t p = s3_prev[s];
+        const int32_t n = s3_next[s];
+        if (p >= 0) s3_next[p] = n; else s3_head[q] = n;
+        if (n >= 0) s3_prev[n] = p; else s3_tail[q] = p;
+        s3_prev[s] = -1;
+        s3_next[s] = -1;
+        s3_queue[s] = -1;
+        s3_count[q]--;
+    }
+
+    void s3_push_tail(int32_t s, int8_t q) {
+        s3_prev[s] = s3_tail[q];
+        s3_next[s] = -1;
+        if (s3_tail[q] >= 0) s3_next[s3_tail[q]] = s;
+        else s3_head[q] = s;
+        s3_tail[q] = s;
+        s3_queue[s] = q;
+        s3_count[q]++;
+    }
+
+    void s3_ghost_insert(int32_t key) {
+        if (key < 0 || ghost_ring.empty() || ghost_present[key]) return;
+        const int32_t old_k = ghost_ring[ghost_head];
+        if (old_k >= 0 && (size_t) old_k < ghost_present.size()) {
+            ghost_present[old_k] = 0;
+        }
+        ghost_ring[ghost_head] = key;
+        ghost_present[key] = 1;
+        if (++ghost_head == ghost_ring.size()) ghost_head = 0;
+    }
+
+    void s3_rebalance_quotas() {
+        if (!use_skew_quota || n_layer <= 0) return;
+        const int32_t dyn_cap = std::max<int32_t>(0, n_slots - fixed);
+        const int32_t main_cap = std::max<int32_t>(1, dyn_cap - s3_small_cap());
+        // Count actually-active (recently hit, freq > 0) main slots per layer rather than total hits:
+        // a narrow layer with 16 experts gets high hit volume even with 16 slots and should NOT steal
+        // slots from a 4x wider layer that has 64 active experts and recurring ghost hits.
+        std::vector<int32_t> active_main(n_layer, 0);
+        for (int32_t s = s3_head[1]; s >= 0; s = s3_next[s]) {
+            if (s3_freq[s] > 0 && key_of[s] >= 0) {
+                const int32_t kl = key_layer(key_of[s]);
+                if (kl >= 0 && kl < n_layer) active_main[kl]++;
+            }
+        }
+        double sum_w = 0.0;
+        std::vector<double> weights(n_layer, 0.0);
+        for (int32_t l = 0; l < n_layer; ++l) {
+            if (!slot_map[l]) continue;
+            layer_ghost_ema[l] *= 0.85f;
+            layer_hit_ema[l]   *= 0.85f;
+            const double w = 1.0 + (double) active_main[l] + (double) layer_ghost_ema[l] * 6.0;
+            weights[l] = w;
+            sum_w += w;
+        }
+        if (sum_w <= 0.0) return;
+        for (int32_t l = 0; l < n_layer; ++l) {
+            if (!slot_map[l]) { layer_quota[l] = 0; continue; }
+            const int32_t q = (int32_t) std::lround((double) main_cap * (weights[l] / sum_w));
+            layer_quota[l] = std::max<int32_t>(1, std::min<int32_t>(main_cap, q));
+        }
+    }
+
+    int32_t s3_victim(int32_t il, bool admit_to_main = false, int32_t tgt_il = -1, const uint8_t * pf_mask = nullptr) {
+        auto is_protected = [&](int32_t s) -> bool {
+            const int32_t k = key_of[s];
+            if (k < 0) return false;
+            if (is_selected(il, k)) return true;
+            if (pf_mask && tgt_il >= 0 && key_layer(k) == tgt_il && pf_mask[key_expert(k)]) return true;
+            return false;
+        };
+
+        // 0. Free dynamic slot O(1) fast path
+        while (!s3_free.empty()) {
+            const int32_t s = s3_free.back();
+            s3_free.pop_back();
+            if (s >= fixed && s < n_slots && key_of[s] < 0) {
+                return s;
+            }
+        }
+
+        const int32_t dyn_cap = std::max<int32_t>(0, n_slots - fixed);
+        const int32_t small_cap = s3_small_cap();
+        const int32_t main_cap  = std::max<int32_t>(1, dyn_cap - small_cap);
+
+        // 1. Evict from small (probation) FIFO when admitting a cold miss into small (or when small > small_cap).
+        // Keeping small_cap slots circulating cold misses isolates one-shot storms from main completely.
+        const int32_t small_trigger = admit_to_main ? (small_cap + 1) : small_cap;
+        int32_t small_guard = s3_count[0] + 1;
+        while (s3_count[0] >= small_trigger && small_guard-- > 0 && s3_head[0] >= 0) {
+            int32_t s = s3_head[0];
+            while (s >= 0 && is_protected(s)) {
+                s = s3_next[s];
+            }
+            if (s < 0) break;
+            if (s3_freq[s] >= 1) {
+                // Proven reuse during probation -> promote to main FIFO tail with 1 clock-pass grace!
+                s3_unlink(s);
+                s3_freq[s] = 1;
+                s3_push_tail(s, 1);
+                const int32_t kl = key_layer(key_of[s]);
+                if (kl >= 0 && kl < n_layer) layer_main_count[kl]++;
+                s3_promotions++;
+                if (s3_count[1] >= main_cap) {
+                    break;
+                }
+            } else {
+                // One-shot cold miss -> evict from small and record in ghost ring (zero main touches!)
+                s3_unlink(s);
+                s3_ghost_insert(key_of[s]);
+                s3_small_evict++;
+                return s;
+            }
+        }
+
+        // 2a. Skew-aware pass on main: ONLY evict already-cold (freq == 0) slots from over-quota layers.
+        // Never cool down freq > 0 hot experts during the over-quota pass.
+        if (use_skew_quota && s3_count[1] > 0) {
+            for (int32_t s = s3_head[1]; s >= 0; s = s3_next[s]) {
+                if (!is_protected(s) && s3_freq[s] == 0) {
+                    const int32_t kl = key_layer(key_of[s]);
+                    if (kl >= 0 && kl < n_layer && layer_main_count[kl] > layer_quota[kl]) {
+                        s3_unlink(s);
+                        layer_main_count[kl]--;
+                        s3_main_evict++;
+                        return s;
+                    }
+                }
+            }
+        }
+
+        // 2b. Standard S3-FIFO clock pass on main (bounded to <= 4 full passes since freq <= 3)
+        int32_t main_guard = s3_count[1] * 4 + 4;
+        while (s3_count[1] > 0 && main_guard-- > 0 && s3_head[1] >= 0) {
+            int32_t s = s3_head[1];
+            while (s >= 0 && is_protected(s)) {
+                s = s3_next[s];
+            }
+            if (s < 0) break;
+            if (s3_freq[s] > 0) {
+                s3_freq[s]--;
+                s3_unlink(s);
+                s3_push_tail(s, 1);
+            } else {
+                const int32_t kl = key_layer(key_of[s]);
+                s3_unlink(s);
+                if (kl >= 0 && kl < n_layer && layer_main_count[kl] > 0) layer_main_count[kl]--;
+                s3_main_evict++;
+                return s;
+            }
+        }
+
+        // 3. Fallback: drain any unprotected slot from small even if below small_cap
+        for (int32_t s = s3_head[0]; s >= 0; s = s3_next[s]) {
+            if (!is_protected(s)) {
+                s3_unlink(s);
+                s3_ghost_insert(key_of[s]);
+                s3_small_evict++;
+                return s;
+            }
+        }
+
+        if (pf_mask) return -1;
+        GGML_ABORT("no MoE cache S3-FIFO victim");
+    }
+
     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
         GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
+        this->n_layer  = n_layer;
         this->n_expert = n_expert;
         this->n_slots  = n_slots;
         this->empty    = n_slots;
@@ -74,6 +331,7 @@ struct moe_cache_lru {
         pf_count.assign((size_t) n_layer*n_expert, 0);
         clock.assign(n_layer, 0);
         seen.assign(n_expert, 0);
+        s3_reset_dynamic();
     }
 
     void set_fixed(int32_t n_fixed) {
@@ -86,6 +344,7 @@ struct moe_cache_lru {
             head[0] = -1;
             tail[0] = -1;
         }
+        s3_reset_dynamic();
     }
 
     // Reset and resize only the replaceable dynamic tail [fixed, new_n_slots), keeping permanent slots [0, fixed) intact.
@@ -122,6 +381,7 @@ struct moe_cache_lru {
             head[0] = fixed;
             tail[0] = n_slots - 1;
         }
+        s3_reset_dynamic();
     }
 
     void move(int32_t s, int c) {
@@ -269,7 +529,13 @@ struct moe_cache_lru {
             }
             if (slots[e] < n_slots) {
                 if (slots[e] >= fixed) {
-                    move(slots[e], class_of(key));
+                    if (use_s3fifo) {
+                        const int32_t s = slots[e];
+                        if (s3_freq[s] < 3) s3_freq[s]++;
+                        if (il >= 0 && il < n_layer) layer_hit_ema[il] += 1.0f;
+                    } else {
+                        move(slots[e], class_of(key));
+                    }
                     n_dyn_hits++;
                 }
                 n_hit++;
@@ -339,25 +605,53 @@ struct moe_cache_lru {
                 const int32_t slot = recyclable.back();
                 recyclable.pop_back();
                 if (slot >= fixed && slot < n_slots && !is_selected(il, key_of[slot])) {
+                    if (use_s3fifo && s3_queue[slot] >= 0) {
+                        if (s3_queue[slot] == 1 && key_of[slot] >= 0) {
+                            const int32_t kl = key_layer(key_of[slot]);
+                            if (kl >= 0 && kl < n_layer && layer_main_count[kl] > 0) layer_main_count[kl]--;
+                        }
+                        s3_unlink(slot);
+                    }
                     s = slot;
                     break;
                 }
             }
+            const int32_t key = make_key(il, e);
+            const bool admit_main = use_s3fifo && ghost_present[key] != 0;
             if (s < 0) {
-                s = victim(il);
+                s = use_s3fifo ? s3_victim(il, admit_main) : victim(il);
             }
             if (key_of[s] >= 0) {
                 slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
             } else {
                 n_filled++;
             }
-            const int32_t key = make_key(il, e);
             key_of[s] = key;
             slots[e]  = s;
-            move(s, class_of(key));
+            if (use_s3fifo) {
+                s3_freq[s] = 0;
+                if (admit_main) {
+                    // Recurring expert seen in ghost ring -> admit straight into protected main FIFO
+                    ghost_present[key] = 0;
+                    s3_ghost_hits++;
+                    if (il >= 0 && il < n_layer) {
+                        layer_ghost_ema[il] += 1.0f;
+                        layer_main_count[il]++;
+                    }
+                    s3_push_tail(s, 1);
+                } else {
+                    // First-time / cold miss -> admit into small probation FIFO (never evicts main directly)
+                    s3_push_tail(s, 0);
+                }
+            } else {
+                move(s, class_of(key));
+            }
             fills.push_back({ e, s });
         }
         clock[il] += n_tokens;
+        if (use_s3fifo && ((++s3_steps & 63u) == 0u)) {
+            s3_rebalance_quotas();
+        }
         seed_active_now = false;
         return true;
     }
@@ -416,7 +710,9 @@ struct moe_cache_lru {
             if (slots[e] < n_slots) {
                 continue;
             }
-            const int32_t s = victim_for_prefetch(tgt_il, active_il, pf_mask.data());
+            const int32_t s = use_s3fifo
+                ? s3_victim(active_il, /*admit_to_main=*/false, tgt_il, pf_mask.data())
+                : victim_for_prefetch(tgt_il, active_il, pf_mask.data());
             if (s < 0) {
                 break;
             }
@@ -429,7 +725,13 @@ struct moe_cache_lru {
             key_of[s] = key;
             slots[e] = s;
             last_use[key] = clock[tgt_il];
-            move(s, 0);
+            if (use_s3fifo) {
+                s3_freq[s] = 0;
+                // Speculative prefetches always enter small probation so mispredictions die in small
+                s3_push_tail(s, 0);
+            } else {
+                move(s, 0);
+            }
             out_fills.push_back({ e, s });
         }
     }
