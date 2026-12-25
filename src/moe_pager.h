@@ -237,6 +237,14 @@ private:
     std::vector<uint64_t> cache_off_;    // per-slot offset into cache_
     std::vector<int> layer_slot_base_;   // first arena slot of layer il
     std::vector<int> layer_slot_count_;  // arena slots per layer
+    std::vector<int> layer_lru_head_;    // MRU slot per layer (-1 = empty)
+    std::vector<int> layer_lru_tail_;    // LRU slot per layer (-1 = empty)
+    std::vector<int> cache_lru_prev_;    // intrusive doubly-linked LRU prev
+    std::vector<int> cache_lru_next_;    // intrusive doubly-linked LRU next
+    std::vector<std::vector<int>> layer_free_slots_; // O(1) free-slot stacks per layer
+    void cache_lru_remove_locked(int il, int slot);
+    void cache_lru_push_front_locked(int il, int slot);
+    void cache_lru_touch_locked(int il, int slot);
     int cache_reserve_slot_locked(int il, int expert, const int32_t * selected, size_t count, bool frequency_gate = false); // mtx held
     std::vector<int> cache_slot_key_;    // slot -> il*n_expert+e, -1 = empty
     std::vector<int>  cache_idx_;        // il*n_expert+e -> slot, -1 = absent

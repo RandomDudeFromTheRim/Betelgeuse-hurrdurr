@@ -1325,6 +1325,38 @@ static void qwen4_host_layer_writeback_cpu(ggml_tensor * dst, int, int, void * u
     *static_cast<int32_t *>(dst->data) = 0;
 }
 
+struct qwen4_pinned_i64_buf {
+    int64_t * ptr = nullptr;
+    size_t    cap = 0;
+
+    ~qwen4_pinned_i64_buf() {
+        if (ptr) {
+            cudaFreeHost(ptr);
+            ptr = nullptr;
+            cap = 0;
+        }
+    }
+
+    int64_t * ensure(size_t n) {
+        if (n <= cap && ptr != nullptr) {
+            return ptr;
+        }
+        if (ptr) {
+            cudaFreeHost(ptr);
+            ptr = nullptr;
+            cap = 0;
+        }
+        const size_t next_cap = std::max<size_t>(n, 64);
+        if (cudaHostAlloc(reinterpret_cast<void **>(&ptr), next_cap * sizeof(int64_t), cudaHostAllocDefault) == cudaSuccess) {
+            cap = next_cap;
+            return ptr;
+        }
+        ptr = nullptr;
+        cap = 0;
+        return nullptr;
+    }
+};
+
 static void qwen4_host_layer_ops_cuda(ggml_tensor * dst, void * stream_ptr, void * userdata) {
     auto * store = static_cast<qsa_host::store *>(userdata);
     const auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
@@ -1332,7 +1364,20 @@ static void qwen4_host_layer_ops_cuda(ggml_tensor * dst, void * stream_ptr, void
         case 0: {
             const auto * idx = dst->src[0];
             int64_t first = 0;
-            GGML_ASSERT(cudaMemcpy(&first, idx->data, sizeof(first), cudaMemcpyDeviceToHost) == cudaSuccess);
+            if (idx->buffer && ggml_backend_buffer_is_host(idx->buffer)) {
+                first = static_cast<const int64_t *>(idx->data)[0];
+            } else {
+                thread_local qwen4_pinned_i64_buf pin;
+                int64_t * h = pin.ensure(1);
+                if (h != nullptr) {
+                    GGML_ASSERT(cudaMemcpyAsync(h, idx->data, sizeof(int64_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess);
+                    GGML_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
+                    first = h[0];
+                } else {
+                    GGML_ASSERT(cudaMemcpyAsync(&first, idx->data, sizeof(first), cudaMemcpyDeviceToHost, stream) == cudaSuccess);
+                    GGML_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
+                }
+            }
             store->load_layer((uint32_t) qwen4_host_op_param(dst, 0), (uint32_t) first, stream);
             break;
         }
@@ -1365,12 +1410,29 @@ static void qwen4_host_layer_ops_cuda(ggml_tensor * dst, void * stream_ptr, void
         }
         default: {
             const auto * idx = dst->src[1];
-            thread_local std::vector<int64_t> cells;
-            cells.resize(idx->ne[0]);
-            GGML_ASSERT(cudaMemcpy(cells.data(), idx->data, cells.size()*sizeof(int64_t),
-                    cudaMemcpyDeviceToHost) == cudaSuccess);
-            store->writeback_layer_rows((uint32_t) qwen4_host_op_param(dst, 0), cells.data(),
-                    (uint32_t) cells.size(), stream);
+            const size_t n = (size_t) idx->ne[0];
+            if (idx->buffer && ggml_backend_buffer_is_host(idx->buffer)) {
+                store->writeback_layer_rows((uint32_t) qwen4_host_op_param(dst, 0),
+                        static_cast<const int64_t *>(idx->data), (uint32_t) n, stream);
+            } else {
+                thread_local qwen4_pinned_i64_buf pin;
+                int64_t * h = pin.ensure(n);
+                if (h != nullptr) {
+                    GGML_ASSERT(cudaMemcpyAsync(h, idx->data, n * sizeof(int64_t),
+                            cudaMemcpyDeviceToHost, stream) == cudaSuccess);
+                    GGML_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
+                    store->writeback_layer_rows((uint32_t) qwen4_host_op_param(dst, 0), h,
+                            (uint32_t) n, stream);
+                } else {
+                    thread_local std::vector<int64_t> cells;
+                    cells.resize(n);
+                    GGML_ASSERT(cudaMemcpyAsync(cells.data(), idx->data, n * sizeof(int64_t),
+                            cudaMemcpyDeviceToHost, stream) == cudaSuccess);
+                    GGML_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
+                    store->writeback_layer_rows((uint32_t) qwen4_host_op_param(dst, 0), cells.data(),
+                            (uint32_t) n, stream);
+                }
+            }
             break;
         }
     }

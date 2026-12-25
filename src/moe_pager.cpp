@@ -738,6 +738,19 @@ bool moe_pager::init_cache(size_t bytes) {
     cache_used_.assign((size_t) cache_slots_, 0);
     cache_stamp_.assign((size_t) cache_slots_, 0);
     cache_state_.assign((size_t) cache_slots_, 0);
+    layer_lru_head_.assign((size_t) n_layer_, -1);
+    layer_lru_tail_.assign((size_t) n_layer_, -1);
+    cache_lru_prev_.assign((size_t) cache_slots_, -1);
+    cache_lru_next_.assign((size_t) cache_slots_, -1);
+    layer_free_slots_.assign((size_t) n_layer_, {});
+    for (int il = 0; il < n_layer_; il++) {
+        const int base = layer_slot_base_[il];
+        const int cnt  = layer_slot_count_[il];
+        layer_free_slots_[il].reserve((size_t) cnt);
+        for (int s = cnt - 1; s >= 0; --s) {
+            layer_free_slots_[il].push_back(base + s);
+        }
+    }
     // Pre-create one cudaEvent_t per cache slot on the main thread (init_cache runs from the llama context init path)
     // Re-armed by cudaEventRecord on every admit; no cudaEventCreate on the doorbell worker thread.
     cache_ev_.assign((size_t) cache_slots_, nullptr);
@@ -786,11 +799,13 @@ const char * moe_pager::cache_find(int il, int expert) {
             return nullptr;
         } else {
             // error: drop the entry so the slot self-heals; event object remains pre-created and reusable
+            cache_lru_remove_locked(il, slot);
             cache_idx_[(size_t) (il * n_expert_ + expert)] = -1;
             cache_used_[(size_t) slot] = 0;
             cache_state_[(size_t) slot] = 0;
             cache_stamp_[(size_t) slot] = 0;
             cache_slot_key_[(size_t) slot] = -1;
+            layer_free_slots_[(size_t) il].push_back(slot);
             n_cache_inflight_--;
             n_cache_evict_++;
             n_cache_miss_++;
@@ -798,6 +813,7 @@ const char * moe_pager::cache_find(int il, int expert) {
         }
     }
     cache_stamp_[(size_t) slot] = ++cache_tick_;
+    cache_lru_touch_locked(il, slot);
     n_cache_hit_++;
     return cache_ + cache_off_[(size_t) slot];
 }
@@ -814,49 +830,83 @@ bool moe_pager::cache_has(int il, int expert) {
     return true;
 }
 
+void moe_pager::cache_lru_remove_locked(int il, int slot) {
+    const int prev = cache_lru_prev_[(size_t) slot];
+    const int next = cache_lru_next_[(size_t) slot];
+    if (prev >= 0) cache_lru_next_[(size_t) prev] = next;
+    else if (layer_lru_head_[(size_t) il] == slot) layer_lru_head_[(size_t) il] = next;
+    if (next >= 0) cache_lru_prev_[(size_t) next] = prev;
+    else if (layer_lru_tail_[(size_t) il] == slot) layer_lru_tail_[(size_t) il] = prev;
+    cache_lru_prev_[(size_t) slot] = -1;
+    cache_lru_next_[(size_t) slot] = -1;
+}
+
+void moe_pager::cache_lru_push_front_locked(int il, int slot) {
+    const int head = layer_lru_head_[(size_t) il];
+    cache_lru_prev_[(size_t) slot] = -1;
+    cache_lru_next_[(size_t) slot] = head;
+    if (head >= 0) cache_lru_prev_[(size_t) head] = slot;
+    else layer_lru_tail_[(size_t) il] = slot;
+    layer_lru_head_[(size_t) il] = slot;
+}
+
+void moe_pager::cache_lru_touch_locked(int il, int slot) {
+    if (layer_lru_head_[(size_t) il] == slot) return;
+    cache_lru_remove_locked(il, slot);
+    cache_lru_push_front_locked(il, slot);
+}
+
 int moe_pager::cache_reserve_slot_locked(int il, int expert, const int32_t * selected, size_t count, bool frequency_gate) {
     const size_t key = (size_t) il * n_expert_ + expert;
     int slot = cache_idx_[key];
     if (slot < 0) {
         const int base_slot = layer_slot_base_[(size_t) il];
         const int n_slots = layer_slot_count_[(size_t) il];
-        thread_local std::vector<char> pinned_tls;
-        std::vector<char> & pinned = pinned_tls;
-        if (pinned.capacity() < (size_t) n_slots) pinned.reserve((size_t) n_slots);
-        pinned.assign((size_t) n_slots, 0);
-        for (size_t index = 0; index < count; ++index) {
-            const int current = selected[index];
-            if (current < 0 || current >= n_expert_) continue;
-            const int cached = cache_idx_[(size_t) il * n_expert_ + current];
-            if (cached >= base_slot && cached < base_slot + n_slots) {
-                pinned[(size_t) cached - (size_t) base_slot] = 1;
+        int chosen = -1;
+        // O(1) fast path: pop a free slot directly instead of scanning all slots
+        auto & free_list = layer_free_slots_[(size_t) il];
+        while (!free_list.empty()) {
+            const int gs = free_list.back();
+            free_list.pop_back();
+            if (!cache_used_[(size_t) gs]) {
+                chosen = gs;
+                break;
             }
         }
         const bool tinylfu = frequency_gate && !exp_freq_.empty();
         const int window = tinylfu ? std::min(n_slots, std::max(4, n_slots / 10)) : 0;
         const bool probation = tinylfu && exp_freq_[key] <= 1;
-        long oldest = std::numeric_limits<long>::max();
-        int chosen = -1;
-        for (int current = 0; current < n_slots; ++current) {
-            const int gs = base_slot + current;
-            if (pinned[(size_t) current]) continue;
-            if (cache_state_[(size_t) gs] == 1) {
-                const cudaEvent_t ev = cache_ev_[(size_t) gs];
-                if (ev && cudaEventQuery(ev) == cudaSuccess) {
-                    cache_state_[(size_t) gs] = 2;
-                    if (n_cache_inflight_ > 0) n_cache_inflight_--;
-                } else {
-                    continue; // still in flight: keep it
+        if (chosen < 0) {
+            thread_local std::vector<char> pinned_tls;
+            std::vector<char> & pinned = pinned_tls;
+            if (count > 0 && selected != nullptr) {
+                if (pinned.capacity() < (size_t) n_slots) pinned.reserve((size_t) n_slots);
+                pinned.assign((size_t) n_slots, 0);
+                for (size_t index = 0; index < count; ++index) {
+                    const int current = selected[index];
+                    if (current < 0 || current >= n_expert_) continue;
+                    const int cached = cache_idx_[(size_t) il * n_expert_ + current];
+                    if (cached >= base_slot && cached < base_slot + n_slots) {
+                        pinned[(size_t) cached - (size_t) base_slot] = 1;
+                    }
                 }
             }
-            if (!cache_used_[(size_t) gs]) {
+            // Walk from LRU tail -> head: first eligible slot IS the oldest (O(1) common case)
+            for (int gs = layer_lru_tail_[(size_t) il]; gs >= 0; gs = cache_lru_prev_[(size_t) gs]) {
+                const int current = gs - base_slot;
+                if (count > 0 && selected != nullptr && pinned[(size_t) current]) continue;
+                if (cache_state_[(size_t) gs] == 1) {
+                    const cudaEvent_t ev = cache_ev_[(size_t) gs];
+                    if (ev && cudaEventQuery(ev) == cudaSuccess) {
+                        cache_state_[(size_t) gs] = 2;
+                        if (n_cache_inflight_ > 0) n_cache_inflight_--;
+                    } else {
+                        continue; // still in flight: keep it
+                    }
+                }
+                if (window < n_slots && tinylfu && (current < window) != probation) continue;
                 chosen = gs;
                 break;
-            }
-            if (window < n_slots && tinylfu && (current < window) != probation) continue;
-            if (cache_stamp_[(size_t) gs] < oldest) {
-                oldest = cache_stamp_[(size_t) gs];
-                chosen = gs;
             }
         }
         if (chosen < 0) return -1;
@@ -869,6 +919,7 @@ int moe_pager::cache_reserve_slot_locked(int il, int expert, const int32_t * sel
                 return -1;
             }
             if (old_key >= 0) cache_idx_[(size_t) old_key] = -1;
+            cache_lru_remove_locked(il, slot);
             // Event object is pre-created at init_cache and reusable; do not destroy here (worker thread path).
             cache_state_[(size_t) slot] = 0;
             n_cache_evict_++;
@@ -876,7 +927,10 @@ int moe_pager::cache_reserve_slot_locked(int il, int expert, const int32_t * sel
         cache_slot_key_[(size_t) slot] = (int) key;
         cache_idx_[key] = slot;
         cache_used_[(size_t) slot] = 1;
+        cache_lru_push_front_locked(il, slot);
         n_cache_fill_++;
+    } else {
+        cache_lru_touch_locked(il, slot);
     }
     cache_stamp_[(size_t) slot] = ++cache_tick_;
     return slot;
@@ -908,6 +962,7 @@ bool moe_pager::cache_admit_from(int il, int expert, const void * src, size_t by
             }
         }
         cache_stamp_[(size_t) existing] = ++cache_tick_;
+        cache_lru_touch_locked(il, existing);
         n_cache_already_resident_++;
         return true;
     }
@@ -956,6 +1011,7 @@ cudaEvent_t moe_pager::cache_admit_d2h(int il, int evicted_expert, const int32_t
                 }
             }
             cache_stamp_[(size_t) existing] = ++cache_tick_;
+            cache_lru_touch_locked(il, existing);
             n_cache_already_resident_++;
             return nullptr;
         }
@@ -974,11 +1030,13 @@ cudaEvent_t moe_pager::cache_admit_d2h(int il, int evicted_expert, const int32_t
         error = cudaMemcpyAsync(dst + gate_bytes + up_bytes, src_down, down_bytes, cudaMemcpyDeviceToHost, d2h_stream);
     if (error != cudaSuccess) {
         // roll the slot back so the arena stays consistent
+        cache_lru_remove_locked(il, slot);
         cache_idx_[(size_t) (il * n_expert_ + evicted_expert)] = -1;
         cache_slot_key_[(size_t) slot] = -1;
         cache_used_[(size_t) slot] = 0;
         cache_stamp_[(size_t) slot] = 0;
         cache_state_[(size_t) slot] = 0;
+        layer_free_slots_[(size_t) il].push_back(slot);
         return nullptr;
     }
     cudaEvent_t ev = cache_ev_[(size_t) slot];
@@ -1020,11 +1078,13 @@ void moe_pager::cache_remove(int il, int expert) {
         if (q != cudaSuccess) {
             if (q != cudaErrorNotReady) {
                 // error: drop the entry so the slot self-heals; keep pre-created event
+                cache_lru_remove_locked(il, slot);
                 cache_idx_[key] = -1;
                 cache_slot_key_[(size_t) slot] = -1;
                 cache_used_[(size_t) slot] = 0;
                 cache_state_[(size_t) slot] = 0;
                 cache_stamp_[(size_t) slot] = 0;
+                layer_free_slots_[(size_t) il].push_back(slot);
                 n_cache_evict_++;
                 n_cache_inflight_--;
             }
@@ -1035,11 +1095,13 @@ void moe_pager::cache_remove(int il, int expert) {
         cache_state_[(size_t) slot] = 2;
         n_cache_inflight_--;
     }
+    cache_lru_remove_locked(il, slot);
     cache_idx_[key] = -1;
     cache_slot_key_[(size_t) slot] = -1;
     cache_used_[(size_t) slot] = 0;
     cache_stamp_[(size_t) slot] = 0;
     cache_state_[(size_t) slot] = 0;
+    layer_free_slots_[(size_t) il].push_back(slot);
 }
 
 bool moe_pager::prefetch(int il, int e) {
@@ -1054,11 +1116,17 @@ bool moe_pager::prefetch(int il, int e) {
 bool moe_pager::fetch_direct_io(int il, int e, void * dst_gate, size_t gate_bytes,
                                 void * dst_up, size_t up_bytes,
                                 void * dst_down, size_t down_bytes, void * stream, int slot_idx) {
-    (void) stream;
     if (il < 0 || il >= n_layer_ || e < 0 || e >= n_expert_) return false;
+    cudaStream_t ws = stream ? static_cast<cudaStream_t>(stream) : static_cast<cudaStream_t>(worker_stream());
+    if (!ws) {
+        n_io_fail_++;
+        return false;
+    }
     const moe_expert_slice * s = slices(il, e);
 
-    const int st = (slot_idx >= 0 ? slot_idx : 0) % (demand_stages_ > 0 ? demand_stages_ : 64);
+    const int st = (slot_idx >= 0 ? slot_idx : 0) % (demand_stages_ > 0 ? demand_stages_ : NSTAGE);
+    ensure_stage_events();
+    sync_stage(st);
     char * src = stage_ + (size_t) st * stage_bytes_;
 
     if (pack_mode_) {
@@ -1093,9 +1161,21 @@ bool moe_pager::fetch_direct_io(int il, int e, void * dst_gate, size_t gate_byte
         const size_t avail = pack_mode_
             ? role_bytes_[(size_t) il * 3 + (size_t) k]
             : ((size_t) s[k].len - skip);
-        cudaMemcpy(dst[k], src + (pack_mode_ ? 0 : off) + skip,
-                   std::min(want[k], avail), cudaMemcpyHostToDevice);
+        if (cudaMemcpyAsync(dst[k], src + (pack_mode_ ? 0 : off) + skip,
+                            std::min(want[k], avail), cudaMemcpyHostToDevice, ws) != cudaSuccess) {
+            n_io_fail_++;
+            return false;
+        }
         if (!pack_mode_) off += s[k].len;
+    }
+    if (st < NSTAGE && stage_ev_[st]) {
+        cudaEventRecord(static_cast<cudaEvent_t>(stage_ev_[st]), ws);
+    }
+    if (!stream) {
+        if (cudaStreamSynchronize(ws) != cudaSuccess) {
+            n_io_fail_++;
+            return false;
+        }
     }
     return true;
 }
@@ -1103,8 +1183,14 @@ bool moe_pager::fetch_direct_io(int il, int e, void * dst_gate, size_t gate_byte
 bool moe_pager::commit(int il, int e, void * dst_gate, size_t gate_bytes,
                                   void * dst_up,     size_t up_bytes,
                                   void * dst_down,   size_t down_bytes) {
-    std::lock_guard<std::mutex> lock(mtx_);
-    return commit_locked(il, e, dst_gate, gate_bytes, dst_up, up_bytes, dst_down, down_bytes);
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        ok = commit_locked(il, e, dst_gate, gate_bytes, dst_up, up_bytes, dst_down, down_bytes);
+    }
+    if (!ok) return false;
+    cudaStream_t ws = static_cast<cudaStream_t>(worker_stream());
+    return ws != nullptr && cudaStreamSynchronize(ws) == cudaSuccess;
 }
 
 bool moe_pager::commit_locked(int il, int e, void * dst_gate, size_t gate_bytes,
@@ -1120,7 +1206,18 @@ bool moe_pager::commit_locked(int il, int e, void * dst_gate, size_t gate_bytes,
     // Tier 1 first: a resident host copy is a PCIe copy, not an NVMe read
     if (cache_ && cache_slots_ > 0) {
         const int cslot = cache_idx_[(size_t) key];
-        if (cslot >= 0) {
+        bool cache_ready = (cslot >= 0);
+        if (cache_ready && cache_state_[(size_t) cslot] == 1) {
+            const cudaEvent_t ev = cache_ev_[(size_t) cslot];
+            const cudaError_t q = ev ? cudaEventQuery(ev) : cudaErrorUnknown;
+            if (q == cudaSuccess) {
+                cache_state_[(size_t) cslot] = 2;
+                if (n_cache_inflight_ > 0) n_cache_inflight_--;
+            } else {
+                cache_ready = false;
+            }
+        }
+        if (cache_ready) {
             const moe_expert_slice * cs = slices(il, e);
             const char * csrc = cache_ + cache_off_[(size_t) cslot];
             // the cache holds the expert COMPACT (gate|up|down, no O_DIRECT
@@ -1133,10 +1230,15 @@ bool moe_pager::commit_locked(int il, int e, void * dst_gate, size_t gate_bytes,
                 const size_t cav = pack_mode_
                     ? role_bytes_[(size_t) il * 3 + (size_t) k]
                     : ((size_t) cs[k].len - cs[k].pre);
-                cudaMemcpy(cdst[k], csrc + coff, std::min(cwant[k], cav), cudaMemcpyHostToDevice);
+                if (cudaMemcpyAsync(cdst[k], csrc + coff, std::min(cwant[k], cav),
+                                    cudaMemcpyHostToDevice, ws) != cudaSuccess) {
+                    n_io_fail_++;
+                    return false;
+                }
                 coff += cav;
             }
             cache_stamp_[(size_t) cslot] = ++cache_tick_;
+            cache_lru_touch_locked(il, cslot);
             n_cache_hit_++;
             return true;
         }
@@ -1156,7 +1258,8 @@ bool moe_pager::commit_locked(int il, int e, void * dst_gate, size_t gate_bytes,
     if (was_prefetch) n_pf_hit_++;
     const moe_expert_slice * s = slices(il, e);
     const uint32_t * bsrc = pack_mode_ ? &bsrc_[(size_t) (il * n_expert_ + e) * 3] : nullptr;
-    char * src = stage_ + (size_t) reqs_[r].stage * stage_bytes_;
+    const int stage = reqs_[r].stage;
+    char * src = stage_ + (size_t) stage * stage_bytes_;
     // each slice starts at an aligned-down offset; skip the stored pre-pad
     // to reach the true expert data (len is aligned up for O_DIRECT).
     // pack mode: all three roles come out of the one blob read at bsrc[k]
@@ -1170,61 +1273,53 @@ bool moe_pager::commit_locked(int il, int e, void * dst_gate, size_t gate_bytes,
         const size_t avail = pack_mode_
             ? role_bytes_[(size_t) il * 3 + (size_t) k]
             : ((size_t) s[k].len - skip);
-        cudaMemcpy(dst[k], src + (pack_mode_ ? 0 : off) + skip,
-                   std::min(want[k], avail), cudaMemcpyHostToDevice);
+        if (cudaMemcpyAsync(dst[k], src + (pack_mode_ ? 0 : off) + skip,
+                            std::min(want[k], avail), cudaMemcpyHostToDevice, ws) != cudaSuccess) {
+            n_io_fail_++;
+            (reqs_[r].demand ? free_demand_ : free_stage_).push_back(stage);
+            reqs_[r].used = false;
+            return false;
+        }
         if (!pack_mode_) off += s[k].len;
+    }
+    ensure_stage_events();
+    if (stage >= 0 && stage < NSTAGE && stage_ev_[stage]) {
+        cudaEventRecord(static_cast<cudaEvent_t>(stage_ev_[stage]), ws);
     }
 
     // keep a host copy so the next time this expert is demanded it comes over
-    // PCIe instead of the NVMe
+    // PCIe instead of the NVMe (uses O(1) LRU reservation)
     if (cache_ && cache_slots_ > 0 && cache_idx_[(size_t) key] < 0) {
-        const int base_slot = layer_slot_base_[(size_t) il];
-        const int n_slots = layer_slot_count_[(size_t) il];
-        int cslot = -1;
-        for (int i = 0; i < n_slots; i++) {
-            if (!cache_used_[(size_t) base_slot + i]) { cslot = base_slot + i; break; }
-        }
-        if (cslot < 0) {   // evict the least recently used
-            long oldest = std::numeric_limits<long>::max();
-            for (int i = 0; i < n_slots; i++) {
-                const int gs = base_slot + i;
-                if (cache_stamp_[(size_t) gs] < oldest) { oldest = cache_stamp_[(size_t) gs]; cslot = gs; }
+        const int cslot = cache_reserve_slot_locked(il, e, nullptr, 0);
+        if (cslot >= 0) {
+            char * csrc = stage_ + (size_t) stage * stage_bytes_;
+            char * cdst = cache_ + cache_off_[(size_t) cslot];
+            size_t at = 0;
+            if (pack_mode_) {
+                const uint32_t * cbs = &bsrc_[(size_t) key * 3];
+                for (int k = 0; k < 3; k++) {
+                    const size_t nb = role_bytes_[(size_t) il * 3 + (size_t) k];
+                    memcpy(cdst + at, csrc + cbs[k], nb);
+                    at += nb;
+                }
+            } else {
+                // compact layout: copy exactly role_bytes_ per role, not the
+                // 4 KiB-rounded slice lengths (which include the O_DIRECT pad)
+                const moe_expert_slice * cs = slices(il, e);
+                const size_t * rb = &role_bytes_[(size_t) il * 3];
+                size_t coff = 0;
+                for (int k = 0; k < 3; k++) {
+                    const size_t nb = rb[k];
+                    memcpy(cdst + at, csrc + coff + cs[k].pre, nb);
+                    at += nb;
+                    coff += cs[k].len;
+                }
             }
-            const int old_key = cache_slot_key_[(size_t) cslot];
-            if (old_key >= 0) cache_idx_[(size_t) old_key] = -1;
-            n_cache_evict_++;
+            cache_state_[(size_t) cslot] = 2;
         }
-        char * csrc = stage_ + (size_t) reqs_[r].stage * stage_bytes_;
-        char * cdst = cache_ + cache_off_[(size_t) cslot];
-        size_t at = 0;
-        if (pack_mode_) {
-            const uint32_t * cbs = &bsrc_[(size_t) key * 3];
-            for (int k = 0; k < 3; k++) {
-                const size_t nb = role_bytes_[(size_t) il * 3 + (size_t) k];
-                memcpy(cdst + at, csrc + cbs[k], nb);
-                at += nb;
-            }
-        } else {
-            // compact layout: copy exactly role_bytes_ per role, not the
-            // 4 KiB-rounded slice lengths (which include the O_DIRECT pad)
-            const moe_expert_slice * cs = slices(il, e);
-            const size_t * rb = &role_bytes_[(size_t) il * 3];
-            size_t coff = 0;
-            for (int k = 0; k < 3; k++) {
-                const size_t nb = rb[k];
-                memcpy(cdst + at, csrc + coff + cs[k].pre, nb);
-                at += nb;
-                coff += cs[k].len;
-            }
-        }
-        cache_slot_key_[(size_t) cslot] = (int) key;
-        cache_used_[(size_t) cslot] = 1;
-        cache_stamp_[(size_t) cslot] = ++cache_tick_;
-        cache_idx_[(size_t) key] = cslot;
-        n_cache_fill_++;
     }
 
-    (reqs_[r].demand ? free_demand_ : free_stage_).push_back(reqs_[r].stage);
+    (reqs_[r].demand ? free_demand_ : free_stage_).push_back(stage);
     reqs_[r].used = false;
     return true;
 }
@@ -1331,8 +1426,14 @@ void * moe_pager::worker_event() {
 bool moe_pager::fetch(int il, int e, void * dst_gate, size_t gate_bytes,
                                 void * dst_up,     size_t up_bytes,
                                 void * dst_down,   size_t down_bytes) {
-    std::lock_guard<std::mutex> lock(mtx_);
-    return commit_locked(il, e, dst_gate, gate_bytes, dst_up, up_bytes, dst_down, down_bytes);
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        ok = commit_locked(il, e, dst_gate, gate_bytes, dst_up, up_bytes, dst_down, down_bytes);
+    }
+    if (!ok) return false;
+    cudaStream_t ws = static_cast<cudaStream_t>(worker_stream());
+    return ws != nullptr && cudaStreamSynchronize(ws) == cudaSuccess;
 }
 
 bool moe_pager::fetch_prefill(int il, const moe_batch_target * targets, int count, void * stream, uint64_t & wait_us) {
@@ -1474,6 +1575,7 @@ bool moe_pager::fetch_batch(int il, const moe_batch_target * targets, int n_targ
                     coff += cav;
                 }
                 cache_stamp_[(size_t) cslot] = ++cache_tick_;
+                cache_lru_touch_locked(il, cslot);
                 n_cache_hit_++;
                 items[i].cache_hit = true;
                 items[i].completed = true;

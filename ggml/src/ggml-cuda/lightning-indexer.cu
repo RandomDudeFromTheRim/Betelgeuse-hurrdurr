@@ -618,11 +618,14 @@ __global__ void qsa_convert_q(const float * q, size_t q_nb1, size_t q_nb2, half 
 // keeping the running top-512 in registers. One launch per query block
 // instead of one per (block x pool tile).
 __global__ void qsa_merge_fused(const float * c2, const float * w, size_t w_nb1, const int2 * visible,
-        uint64_t * best, int n_pool) {
+        uint64_t * best, int n_pool, const int32_t * tflags = nullptr) {
+    const int q = blockIdx.x;
+    if (tflags && tflags[q] == 0) {
+        return;
+    }
     constexpr int items = (qsa_pools + qsa_top)/qsa_block;
     using sort = cub::BlockRadixSort<uint64_t, qsa_block, items>;
     __shared__ typename sort::TempStorage storage;
-    const int q = blockIdx.x;
     const int t = threadIdx.x;
     const int2 span = visible[q];
     const float * wrow = reinterpret_cast<const float *>(reinterpret_cast<const char *>(w) + size_t(q)*w_nb1);
@@ -824,21 +827,16 @@ static bool lightning_indexer_compact_tc(ggml_backend_cuda_context & ctx, ggml_t
             cudaGetLastError();
             return false;
         }
-        bool need_merge = !thresh_on;
         if (thresh_on) {
             qsa_thresh_topk<<<count, qsa_block, 0, stream>>>(
                 c2.get(), (const float *) w->data, w->nb[1], visible + row0, best.get(),
                 cand.get(), tflags.get(), n_pool);
-            static thread_local int32_t flags_h[128];
-            CUDA_CHECK(cudaMemcpyAsync(flags_h, tflags.get(), count*sizeof(int32_t),
-                    cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            need_merge = false;
-            for (int i = 0; i < count; ++i) need_merge = need_merge || flags_h[i] != 0;
-        }
-        if (need_merge) {
+            // Device-side per-row early exit on tflags[blockIdx.x] == 0: zero D2H copy, zero stream sync.
             qsa_merge_fused<<<count, qsa_block, 0, stream>>>(
-                c2.get(), (const float *) w->data, w->nb[1], visible + row0, best.get(), n_pool);
+                c2.get(), (const float *) w->data, w->nb[1], visible + row0, best.get(), n_pool, tflags.get());
+        } else {
+            qsa_merge_fused<<<count, qsa_block, 0, stream>>>(
+                c2.get(), (const float *) w->data, w->nb[1], visible + row0, best.get(), n_pool, nullptr);
         }
         qsa_selected_cells<<<count, qsa_block, 0, stream>>>(c2.get(), nullptr, best.get(), members,
             tail + 3*row0, visible + row0, static_cast<int32_t *>(dst->data) + int64_t(row0)*stride,

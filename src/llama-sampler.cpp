@@ -2931,30 +2931,52 @@ static void llama_sampler_penalties_accept(struct llama_sampler * smpl, llama_to
 static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (llama_sampler_penalties *) smpl->ctx;
 
-    if (ctx->is_disabled()) {
+    if (ctx->is_disabled() || ctx->token_count.empty()) {
         return;
     }
 
-    // Apply frequency and presence penalties to the cur_p
+    auto apply_one = [&](llama_token_data & td, int count) {
+        assert(count > 0 && count <= ctx->penalty_last_n);
+
+        // The academic publication that described this technique actually just only divided, but that would cause tokens with negative logits to become more likely, which is obviously wrong.
+        // This is common fix for this problem, which is to multiply by the penalty instead of dividing.
+        if (td.logit <= 0) {
+            td.logit *= ctx->penalty_repeat;
+        } else {
+            td.logit /= ctx->penalty_repeat;
+        }
+
+        td.logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+    };
+
+    // O(penalty_last_n) fast path: when cur_p is direct vocab-indexed (data[id].id == id for every
+    // penalized token), avoid O(n_vocab) unordered_map hash lookups across 150K-262K tokens.
+    if (!cur_p->sorted && ctx->token_count.size() * 4 < cur_p->size) {
+        bool all_direct = true;
+        for (const auto & kv : ctx->token_count) {
+            const llama_token id = kv.first;
+            if (id < 0 || (size_t) id >= cur_p->size || cur_p->data[id].id != id) {
+                all_direct = false;
+                break;
+            }
+        }
+        if (all_direct) {
+            for (const auto & kv : ctx->token_count) {
+                apply_one(cur_p->data[kv.first], kv.second);
+            }
+            cur_p->sorted = false;
+            return;
+        }
+    }
+
+    // General fallback for sorted / truncated candidate arrays
     for (size_t i = 0; i < cur_p->size; ++i) {
         const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
         if (token_iter == ctx->token_count.end()) {
             continue;
         }
 
-        const int count = token_iter->second;
-
-        assert(count > 0 && count <= ctx->penalty_last_n);
-
-        // The academic publication that described this technique actually just only divided, but that would cause tokens with negative logits to become more likely, which is obviously wrong.
-        // This is common fix for this problem, which is to multiply by the penalty instead of dividing.
-        if (cur_p->data[i].logit <= 0) {
-            cur_p->data[i].logit *= ctx->penalty_repeat;
-        } else {
-            cur_p->data[i].logit /= ctx->penalty_repeat;
-        }
-
-        cur_p->data[i].logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+        apply_one(cur_p->data[i], token_iter->second);
     }
 
     cur_p->sorted = false;
