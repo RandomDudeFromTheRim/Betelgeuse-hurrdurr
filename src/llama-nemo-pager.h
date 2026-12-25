@@ -10,6 +10,7 @@
 #include <liburing.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 // One pager per CUDA context. The scheduler fences the previous layer before plan().
@@ -50,7 +51,21 @@ struct llama_nemo_pager {
     size_t bytes = 0;
     char * memory = nullptr;
     bool registered = false;
+    bool registered_file = false;
+    bool registered_buf = false;
+    size_t registered_buf_bytes = 0;
+    size_t ring_stage_bytes = 0;
+    bool ring_disabled = false;
+    bool ring_single_issuer = false;
+    pid_t ring_owner_tid = 0;
     cudaStream_t stream = nullptr;
+    cudaStream_t d2h_stream = nullptr;
+    cudaEvent_t h2d_ready_ev = nullptr;
+    cudaEvent_t d2h_layer_ev = nullptr;
+    cudaEvent_t h2d_slot_ev = nullptr;
+    std::array<cudaEvent_t, depth> d2h_done_ev{};
+    bool h2d_pending = false;
+    bool d2h_pending = false;
     io_uring ring{};
     bool initialized = false;
 
@@ -92,9 +107,19 @@ struct llama_nemo_pager {
 
     ~llama_nemo_pager() {
         if (initialized) io_uring_queue_exit(&ring);
+        if (d2h_stream) {
+            cudaStreamSynchronize(d2h_stream);
+            cudaStreamDestroy(d2h_stream);
+        }
         if (stream) {
             cudaStreamSynchronize(stream);
             cudaStreamDestroy(stream);
+        }
+        if (h2d_ready_ev) cudaEventDestroy(h2d_ready_ev);
+        if (d2h_layer_ev) cudaEventDestroy(d2h_layer_ev);
+        if (h2d_slot_ev)  cudaEventDestroy(h2d_slot_ev);
+        for (auto & ev : d2h_done_ev) {
+            if (ev) cudaEventDestroy(ev);
         }
         if (registered) cudaHostUnregister(memory);
         if (memory) munmap(memory, bytes);
@@ -207,10 +232,7 @@ struct llama_nemo_pager {
         const char * ke = std::getenv("BEL_NEMO_KEEP_EVICTED");
         keep_evicted = ke && std::atoi(ke) != 0;
         for (int i = slots - 1; i >= 0; --i) free_slots.push_back(i);
-        if (io_uring_queue_init(depth + pf_experts * 2, &ring, 0) < 0) {
-            throw std::runtime_error("Nemo io_uring setup failed");
-        }
-        initialized = true;
+        ring_stage_bytes = stage_bytes;
         void * base = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
         if (base == MAP_FAILED) throw std::runtime_error("Nemo victim allocation failed");
         memory = static_cast<char *>(base);
@@ -223,6 +245,7 @@ struct llama_nemo_pager {
                 landing.push_back(memory + stage_bytes + size_t(i) * BEL_NEMO_EXPERT_BYTES);
             }
         }
+        init_ring(/*allow_single_issuer=*/true);
         if (cudaHostRegister(memory, bytes, cudaHostRegisterDefault) != cudaSuccess) {
             throw std::runtime_error("Nemo victim registration failed");
         }
@@ -230,8 +253,115 @@ struct llama_nemo_pager {
         if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
             throw std::runtime_error("Nemo DMA stream creation failed");
         }
-        LLAMA_LOG_INFO("Nemo pager: GPU %d, host %d slots, %d projection stages (nss=%d host_pol=%d pf_gate=%d)\n",
-                lru.n_slots, slots, depth, (int) use_nss, host_policy, pf_demand_gate);
+        if (cudaStreamCreateWithFlags(&d2h_stream, cudaStreamNonBlocking) != cudaSuccess) {
+            throw std::runtime_error("Nemo D2H DMA stream creation failed");
+        }
+        check(cudaEventCreateWithFlags(&h2d_ready_ev, cudaEventDisableTiming));
+        check(cudaEventCreateWithFlags(&d2h_layer_ev, cudaEventDisableTiming));
+        check(cudaEventCreateWithFlags(&h2d_slot_ev,  cudaEventDisableTiming));
+        for (auto & ev : d2h_done_ev) {
+            check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+        }
+        LLAMA_LOG_INFO("Nemo pager: GPU %d, host %d slots, %d projection stages (nss=%d host_pol=%d pf_gate=%d reg_fd=%d reg_buf=%d single_issuer=%d)\n",
+                lru.n_slots, slots, depth, (int) use_nss, host_policy, pf_demand_gate,
+                (int) registered_file, (int) registered_buf, (int) ring_single_issuer);
+    }
+
+    static pid_t current_tid() {
+        return static_cast<pid_t>(syscall(SYS_gettid));
+    }
+
+    void init_ring(bool allow_single_issuer) {
+        if (initialized) {
+            io_uring_queue_exit(&ring);
+            initialized = false;
+        }
+        ring = {};
+        registered_file = false;
+        registered_buf = false;
+        registered_buf_bytes = 0;
+        ring_disabled = false;
+        ring_single_issuer = false;
+        ring_owner_tid = 0;
+
+        const unsigned entries = unsigned(depth + pf_experts * 2);
+        bool ring_ok = false;
+#if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN) && defined(IORING_SETUP_COOP_TASKRUN) && defined(IORING_SETUP_R_DISABLED)
+        if (allow_single_issuer) {
+            // R_DISABLED lets init() register files/buffers on the setup thread without
+            // binding submitter_task, avoiding -EEXIST when decode runs on a worker thread.
+            io_uring_params p{};
+            p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN |
+                      IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_R_DISABLED;
+            if (io_uring_queue_init_params(entries, &ring, &p) == 0) {
+                ring_ok = true;
+                ring_disabled = true;
+                ring_single_issuer = true;
+            }
+        }
+#endif
+#if defined(IORING_SETUP_COOP_TASKRUN)
+        if (!ring_ok) {
+            io_uring_params p{};
+            p.flags = IORING_SETUP_COOP_TASKRUN;
+            if (io_uring_queue_init_params(entries, &ring, &p) == 0) {
+                ring_ok = true;
+            }
+        }
+#endif
+        if (!ring_ok) {
+            if (io_uring_queue_init(entries, &ring, 0) < 0) {
+                throw std::runtime_error("Nemo io_uring setup failed");
+            }
+        }
+        initialized = true;
+
+        // Register active backing fd and contiguous staging arena with io_uring to avoid
+        // per-read kernel fd-table lookups and get_user_pages() pinning on O_DIRECT reads.
+        int reg_fd = use_nss ? nss_fd : fd;
+        if (reg_fd >= 0 && io_uring_register_files(&ring, &reg_fd, 1) == 0) {
+            registered_file = true;
+        }
+        if (memory && ring_stage_bytes > 0 && ring_stage_bytes <= (1ULL << 30)) {
+            iovec iov{};
+            iov.iov_base = memory;
+            iov.iov_len  = ring_stage_bytes;
+            if (io_uring_register_buffers(&ring, &iov, 1) == 0) {
+                registered_buf = true;
+                registered_buf_bytes = ring_stage_bytes;
+            }
+        }
+    }
+
+    void ensure_ring_ready() {
+        const pid_t tid = current_tid();
+        if (ring_disabled) {
+            const int er = io_uring_enable_rings(&ring);
+            if (er < 0) GGML_ABORT("Nemo io_uring_enable_rings failed: %d", er);
+            ring_disabled = false;
+            ring_owner_tid = tid;
+            return;
+        }
+        if (ring_single_issuer && ring_owner_tid != 0 && ring_owner_tid != tid) {
+            // A different worker thread took over decode; downgrade to multi-thread-safe COOP_TASKRUN
+            // instead of letting the kernel fail submit with -EEXIST.
+            GGML_ASSERT(pending == 0 && pf_inflight == 0);
+            init_ring(/*allow_single_issuer=*/false);
+        }
+    }
+
+    void prep_read(io_uring_sqe * sqe, char * buf, unsigned len, uint64_t off) const {
+        const int target_fd = registered_file ? 0 : (use_nss ? nss_fd : fd);
+        const bool in_reg_buf = registered_buf && buf >= memory &&
+            size_t(buf - memory) + size_t(len) <= registered_buf_bytes;
+        if (in_reg_buf) {
+            io_uring_prep_read_fixed(sqe, target_fd, buf, len, off, 0);
+        } else {
+            io_uring_prep_read(sqe, target_fd, buf, len, off);
+        }
+        if (registered_file) {
+            sqe->flags |= IOSQE_FIXED_FILE;
+        }
     }
 
     char * host(int slot, int part) const {
@@ -304,6 +434,10 @@ struct llama_nemo_pager {
 
     void prefetch_submit(int active_il, int tgt_il, const moe_cache_lru & lru, const int32_t * pred_ids,
                          const float * pred_scores, int n_pred, float tau, int budget) {
+        ensure_ring_ready();
+        if (h2d_pending && cudaEventQuery(h2d_ready_ev) == cudaSuccess) {
+            reclaim_h2d_staging();
+        }
         poll_pf_cqes();
         // Reclaim ONLY unbound ready buffers whose target layer already passed (fixes h>=2!).
         for (int s = 0; s < pf_experts; ++s) {
@@ -351,7 +485,7 @@ struct llama_nemo_pager {
                 pf_pad[ps][0] = pf_pad[ps][1] = 0;
                 auto * sqe = io_uring_get_sqe(&ring);
                 if (!sqe) { pf_state[ps] = 0; pf_dir[key] = -1; pf_key[ps] = -1; return; }
-                io_uring_prep_read(sqe, nss_fd, pf_stage(ps, 0), unsigned(BEL_NEMO_EXPERT_BYTES), nss_offset(tgt_il, e));
+                prep_read(sqe, pf_stage(ps, 0), unsigned(BEL_NEMO_EXPERT_BYTES), nss_offset(tgt_il, e));
                 io_uring_sqe_set_data64(sqe, PF_TAG | (uint64_t(ps) << 1));
                 pf_bytes += BEL_NEMO_EXPERT_BYTES;
             } else {
@@ -364,7 +498,7 @@ struct llama_nemo_pager {
                     pf_pad[ps][part] = pad;
                     auto * sqe = io_uring_get_sqe(&ring);
                     if (!sqe) { pf_state[ps] = 0; pf_dir[key] = -1; pf_key[ps] = -1; return; }
-                    io_uring_prep_read(sqe, fd, pf_stage(ps, part), len, offset - pad);
+                    prep_read(sqe, pf_stage(ps, part), len, offset - pad);
                     io_uring_sqe_set_data64(sqe, PF_TAG | (uint64_t(ps) << 1) | uint64_t(part));
                     pf_bytes += len;
                 }
@@ -455,13 +589,39 @@ struct llama_nemo_pager {
     }
 
     void submit() {
+        ensure_ring_ready();
         while (io_uring_sq_ready(&ring)) {
             const int n = io_uring_submit(&ring);
             if (n <= 0 && n != -EINTR) GGML_ABORT("Nemo submission failed: %d", n);
         }
     }
 
-    void finish() {
+    void reclaim_h2d_staging() {
+        // Safe to run only after h2d_ready_ev (or stream sync) has completed.
+        for (int i = 0; i < exchanges; ++i) {
+            if (exchange[i] >= 0) {
+                std::swap(landing[i], landing[nss_depth + exchange[i]]);
+                exchange[i] = -1;
+            }
+        }
+        exchanges = 0;
+        for (int s = 0; s < pf_experts; ++s) {
+            if (pf_state[s] == 3) {
+                if (pf_key[s] >= 0) pf_dir[pf_key[s]] = -1;
+                pf_key[s] = -1;
+                pf_state[s] = 0;
+            }
+        }
+        h2d_pending = false;
+    }
+
+    void sync_pending_h2d() {
+        if (!h2d_pending) return;
+        check(cudaEventSynchronize(h2d_ready_ev));
+        reclaim_h2d_staging();
+    }
+
+    void reap_demand_cqes() {
         while (pending || pf_demand_wait) {
             io_uring_cqe * cqe = nullptr;
             const int rc = io_uring_wait_cqe(&ring, &cqe);
@@ -486,32 +646,46 @@ struct llama_nemo_pager {
             io_uring_cqe_seen(&ring, cqe);
             --pending;
         }
+    }
+
+    void finish() {
+        reap_demand_cqes();
         check(cudaStreamSynchronize(stream));
-        // Both the landing buffer and the old host slot may still be H2D sources until this fence.
-        for (int i = 0; i < exchanges; ++i) {
-            if (exchange[i] >= 0) {
-                std::swap(landing[i], landing[nss_depth + exchange[i]]);
-                exchange[i] = -1;
-            }
+        reclaim_h2d_staging();
+    }
+
+    template <typename WaitFn, typename BackendT>
+    void finish_async(WaitFn wait_fn, BackendT backend) {
+        if (!wait_fn) {
+            finish();
+            return;
         }
-        exchanges = 0;
-        for (int s = 0; s < pf_experts; ++s) {
-            if (pf_state[s] == 3) {
-                if (pf_key[s] >= 0) pf_dir[pf_key[s]] = -1;
-                pf_key[s] = -1;
-                pf_state[s] = 0;
-            }
-        }
+        reap_demand_cqes();
+        check(cudaEventRecord(h2d_ready_ev, stream));
+        h2d_pending = true;
+        // GPU-side stream wait: compute stream stalls only until H2D finishes; host returns immediately.
+        wait_fn(backend, static_cast<void *>(h2d_ready_ev));
     }
 
     void start(int layer, moe_cache_lru & lru, const std::vector<moe_cache_lru::fill> & fills,
                const std::vector<int32_t> & previous, bool overlap, bool decode) {
+        ensure_ring_ready();
+        // Ensure prior layer's deferred H2Ds finished before overwriting staging buffers / landing swaps.
+        sync_pending_h2d();
+        // Order this layer's H2Ds after any prior layer's D2H saves on d2h_stream (GPU-side, zero host sync).
+        if (d2h_pending) {
+            check(cudaStreamWaitEvent(stream, d2h_layer_ev, 0));
+            d2h_pending = false;
+        }
         host_hits = saves = read_bytes = 0;
         GGML_ASSERT(pending == 0);
         if (reuse) {
             reuse->observe(lru, layer);
             reuse->recycle(lru, directory);
         }
+        int d2h_ev_idx = 0;
+        bool any_d2h = false;
+        bool need_d2h_wait_h2d = false;
         for (const auto & f : fills) {
             const int key = lru.make_key(layer, f.expert);
             const int src = directory[key];
@@ -533,10 +707,23 @@ struct llama_nemo_pager {
             if (dst >= 0) ++saves;
             if (src >= 0) ++host_hits;
             if (dst >= 0) {
+                // If an earlier H2D in this layer freed a host slot that reserve() could have popped,
+                // order d2h_stream after stream via GPU event before writing to host(dst).
+                if (need_d2h_wait_h2d) {
+                    check(cudaEventRecord(h2d_slot_ev, stream));
+                    check(cudaStreamWaitEvent(d2h_stream, h2d_slot_ev, 0));
+                    need_d2h_wait_h2d = false;
+                }
                 for (int part = 0; part < 2; ++part) {
                     char * gpu = banks[part] + f.slot * projection;
-                    check(cudaMemcpyAsync(host(dst, part), gpu, projection, cudaMemcpyDeviceToHost, stream));
+                    check(cudaMemcpyAsync(host(dst, part), gpu, projection, cudaMemcpyDeviceToHost, d2h_stream));
                 }
+                // Full-duplex PCIe overlap: record per-slot D2H completion on d2h_stream and gate only
+                // this fill's H2D on stream, so subsequent fills' D2Hs overlap with earlier fills' H2Ds.
+                cudaEvent_t ev = d2h_done_ev[d2h_ev_idx++ % depth];
+                check(cudaEventRecord(ev, d2h_stream));
+                check(cudaStreamWaitEvent(stream, ev, 0));
+                any_d2h = true;
             }
             if (src >= 0) {
                 for (int part = 0; part < 2; ++part) {
@@ -570,7 +757,7 @@ struct llama_nemo_pager {
                 const unsigned len = unsigned(BEL_NEMO_EXPERT_BYTES);
                 auto * sqe = io_uring_get_sqe(&ring);
                 GGML_ASSERT(sqe);
-                io_uring_prep_read(sqe, nss_fd, stage, len, nss_offset(layer, f.expert));
+                prep_read(sqe, stage, len, nss_offset(layer, f.expert));
                 io_uring_sqe_set_data64(sqe, pending);
                 reads[pending++] = { nullptr, stage, len, true, f.slot };
                 read_bytes += len;
@@ -587,7 +774,7 @@ struct llama_nemo_pager {
                     const unsigned len = pad ? stride : projection;
                     auto * sqe = io_uring_get_sqe(&ring);
                     GGML_ASSERT(sqe);
-                    io_uring_prep_read(sqe, fd, stage, len, offset - pad);
+                    prep_read(sqe, stage, len, offset - pad);
                     io_uring_sqe_set_data64(sqe, pending);
                     reads[pending++] = { gpu, stage + pad, len, false, -1 };
                     read_bytes += len;
@@ -597,7 +784,7 @@ struct llama_nemo_pager {
                     }
                 }
             }
-            // A later D2H on the same stream can reuse this slot after both H2Ds.
+            // A later D2H on d2h_stream will wait on h2d_slot_ev before reusing this freed slot.
             if (src >= 0 && borrow) {
                 reuse->loans.emplace_back(f.slot, key);
             } else if (src >= 0 && shadow_limit) {
@@ -609,7 +796,12 @@ struct llama_nemo_pager {
                 directory[key] = -1;
                 keys[src] = -1;
                 free_slots.push_back(src);
+                need_d2h_wait_h2d = true;
             }
+        }
+        if (any_d2h) {
+            check(cudaEventRecord(d2h_layer_ev, d2h_stream));
+            d2h_pending = true;
         }
         disk_history = (disk_history << 1) | (read_bytes != 0);
         if (reuse) {

@@ -355,6 +355,7 @@ struct llama_moe_cache::impl {
     using copy_stream_record_pf_t     = void (*)(ggml_backend_t);
     using copy_stream_query_pf_t      = bool (*)(ggml_backend_t);
     using stream_record_t             = void (*)(ggml_backend_t, void *, bool);
+    using stream_wait_event_t         = void (*)(ggml_backend_t, void *);
 
     // a GPU with its own budget and banks, it caches the layers assigned to it
     struct device {
@@ -367,6 +368,7 @@ struct llama_moe_cache::impl {
         copy_stream_record_pf_t pf_record         = nullptr;
         copy_stream_query_pf_t  pf_query          = nullptr;
         stream_record_t         stream_record     = nullptr;
+        stream_wait_event_t     stream_wait       = nullptr;
         size_t host_bytes = 0; // host experts of the layers it caches
         double split = 0.0;    // share of the budget
 
@@ -888,6 +890,7 @@ struct llama_moe_cache::impl {
                 d.pf_record         = (copy_stream_record_pf_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_copy_stream_record_prefetch");
                 d.pf_query          = (copy_stream_query_pf_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_copy_stream_query_prefetch");
                 d.stream_record     = (stream_record_t)         ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_stream_record");
+                d.stream_wait       = (stream_wait_event_t)     ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_stream_wait_event");
             }
         }
         if (const char * ov = getenv("BEL_MOE_CACHE_OVERLAP"); ov != nullptr && *ov != '\0') {
@@ -2408,7 +2411,7 @@ struct llama_moe_cache::impl {
 #if defined(__linux__) && defined(GGML_USE_CUDA)
             if (pager && l.has_fills) {
                 const auto start = now_ns();
-                pager->finish();
+                pager->finish_async(d.stream_wait, backend);
                 nemo_sum_wait_ns += now_ns() - start;
             } else
 #endif

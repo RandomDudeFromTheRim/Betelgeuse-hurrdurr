@@ -444,12 +444,17 @@ struct events {
     cudaStream_t stream = nullptr;
     cudaEvent_t ready = nullptr;
     cudaEvent_t done = nullptr;
+    cudaEvent_t stage_done[2] = {nullptr, nullptr};
     void allocate() {
         cu(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         cu(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
         cu(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
+        cu(cudaEventCreateWithFlags(&stage_done[0], cudaEventDisableTiming));
+        cu(cudaEventCreateWithFlags(&stage_done[1], cudaEventDisableTiming));
     }
     ~events() {
+        if (stage_done[1]) cudaEventDestroy(stage_done[1]);
+        if (stage_done[0]) cudaEventDestroy(stage_done[0]);
         if (done) cudaEventDestroy(done);
         if (ready) cudaEventDestroy(ready);
         if (stream) cudaStreamDestroy(stream);
@@ -1642,6 +1647,43 @@ void store::flush_resident() {
 uint32_t store::load_layer(uint32_t layer, uint32_t first_cell, cudaStream_t consumer) {
     auto & p = *pool;
     (void) consumer;
+    auto upload_range_pingpong = [&](unsigned char * dev, uint32_t from_cell, uint32_t to_cell) {
+        if (to_cell <= from_cell) return;
+        const size_t min_block_bytes = size_t(p.cfg.block_rows) * p.cfg.row_bytes;
+        const bool can_pingpong = (p.stage_bytes / 2) >= min_block_bytes;
+        const size_t half_bytes = can_pingpong ? (p.stage_bytes / 2) : p.stage_bytes;
+        const uint32_t chunk_rows = (uint32_t) std::max<size_t>(p.cfg.block_rows,
+                (half_bytes / p.cfg.row_bytes / p.cfg.block_rows) * p.cfg.block_rows);
+        int buf = 0;
+        bool armed[2] = {false, false};
+        for (uint32_t base = from_cell; base < to_cell; base += chunk_rows) {
+            if (armed[buf]) {
+                cu(cudaEventSynchronize(p.sync.stage_done[buf]));
+                armed[buf] = false;
+            }
+            const uint32_t rows = std::min(chunk_rows, to_cell - base);
+            unsigned char * stage_ptr = static_cast<unsigned char *>(p.stage.p) + (can_pingpong ? size_t(buf) * half_bytes : 0);
+            for (uint32_t off = 0; off < rows; ) {
+                const uint32_t cell = base + off;
+                const uint32_t rows_in_block = std::min<uint32_t>(p.cfg.block_rows - cell % p.cfg.block_rows, rows - off);
+                p.read_history(p.id(layer, cell), p.offset(cell),
+                        stage_ptr + size_t(off) * p.cfg.row_bytes,
+                        size_t(rows_in_block) * p.cfg.row_bytes);
+                off += rows_in_block;
+            }
+            cu(cudaMemcpyAsync(dev + size_t(base) * p.cfg.row_bytes, stage_ptr,
+                    size_t(rows) * p.cfg.row_bytes, cudaMemcpyHostToDevice, p.sync.stream));
+            cu(cudaEventRecord(p.sync.stage_done[buf], p.sync.stream));
+            armed[buf] = true;
+            p.metrics.h2d_bytes += size_t(rows) * p.cfg.row_bytes;
+            p.metrics.h2d_gather_row_bytes += size_t(rows) * p.cfg.row_bytes;
+            if (can_pingpong) buf ^= 1;
+        }
+        // Drain only the final in-flight buffer(s) so p.stage.p is safe for subsequent host ops.
+        for (int b = 0; b < 2; ++b) {
+            if (armed[b]) cu(cudaEventSynchronize(p.sync.stage_done[b]));
+        }
+    };
     if (p.resident_active) {
         p.resident_flushing = true;
         p.prepare();
@@ -1650,24 +1692,7 @@ uint32_t store::load_layer(uint32_t layer, uint32_t first_cell, cudaStream_t con
         p.resident_first = first_cell;
         if (first_cell > p.resident_upto[layer]) {
             auto * dev = static_cast<unsigned char *>((*p.resident_bufs[layer]).p);
-            const uint32_t chunk_rows = (uint32_t) std::max<size_t>(p.cfg.block_rows,
-                    (p.stage_bytes / p.cfg.row_bytes / p.cfg.block_rows) * p.cfg.block_rows);
-            for (uint32_t base = p.resident_upto[layer]; base < first_cell; base += chunk_rows) {
-                const uint32_t rows = std::min(chunk_rows, first_cell - base);
-                for (uint32_t off = 0; off < rows; ) {
-                    const uint32_t cell = base + off;
-                    const uint32_t rows_in_block = std::min<uint32_t>(p.cfg.block_rows - cell % p.cfg.block_rows, rows - off);
-                    p.read_history(p.id(layer, cell), p.offset(cell),
-                            static_cast<unsigned char *>(p.stage.p) + size_t(off)*p.cfg.row_bytes,
-                            size_t(rows_in_block)*p.cfg.row_bytes);
-                    off += rows_in_block;
-                }
-                cu(cudaMemcpyAsync(dev + size_t(base)*p.cfg.row_bytes, p.stage.p,
-                        size_t(rows)*p.cfg.row_bytes, cudaMemcpyHostToDevice, p.sync.stream));
-                cu(cudaStreamSynchronize(p.sync.stream));
-                p.metrics.h2d_bytes += size_t(rows)*p.cfg.row_bytes;
-                p.metrics.h2d_gather_row_bytes += size_t(rows)*p.cfg.row_bytes;
-            }
+            upload_range_pingpong(dev, p.resident_upto[layer], first_cell);
             p.resident_upto[layer] = first_cell;
         }
         cu(cudaEventRecord(p.sync.ready, p.sync.stream));
@@ -1679,24 +1704,7 @@ uint32_t store::load_layer(uint32_t layer, uint32_t first_cell, cudaStream_t con
     p.layer_slot = slot;
     if (first_cell) {
         auto * dev = static_cast<unsigned char *>(p.layer_bufs[slot].p);
-        const uint32_t chunk_rows = (uint32_t) std::max<size_t>(p.cfg.block_rows,
-                (p.stage_bytes / p.cfg.row_bytes / p.cfg.block_rows) * p.cfg.block_rows);
-        for (uint32_t base = 0; base < first_cell; base += chunk_rows) {
-            const uint32_t rows = std::min(chunk_rows, first_cell - base);
-            for (uint32_t off = 0; off < rows; ) {
-                const uint32_t cell = base + off;
-                const uint32_t rows_in_block = std::min<uint32_t>(p.cfg.block_rows - cell % p.cfg.block_rows, rows - off);
-                p.read_history(p.id(layer, cell), p.offset(cell),
-                        static_cast<unsigned char *>(p.stage.p) + size_t(off)*p.cfg.row_bytes,
-                        size_t(rows_in_block)*p.cfg.row_bytes);
-                off += rows_in_block;
-            }
-            cu(cudaMemcpyAsync(dev + size_t(base)*p.cfg.row_bytes, p.stage.p,
-                    size_t(rows)*p.cfg.row_bytes, cudaMemcpyHostToDevice, p.sync.stream));
-            cu(cudaStreamSynchronize(p.sync.stream));
-            p.metrics.h2d_bytes += size_t(rows)*p.cfg.row_bytes;
-            p.metrics.h2d_gather_row_bytes += size_t(rows)*p.cfg.row_bytes;
-        }
+        upload_range_pingpong(dev, 0, first_cell);
     }
     cu(cudaEventRecord(p.sync.ready, p.sync.stream));
     return slot;
