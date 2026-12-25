@@ -35,6 +35,11 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
         (const float *) x->data, (const float *) y->data, (float *) dst->data, a, n);
 }
 
+// SWAR check: returns non-zero iff any of the eight 3-bit codes in bits[23:0] equals 7 (0b111).
+static __device__ __forceinline__ bool nemo_has_escape_swar(const unsigned bits) {
+    return ((bits & (bits >> 1) & (bits >> 2)) & 0x00249249u) != 0u;
+}
+
 // NemoChonk BF16 exponent-window fused matmul (see src/nemochonk-bf16win.h)
 // dst[rows, T] = W[cols, rows] packed x x[cols, T]; one warp per output row,
 // BF16 words reconstructed in registers once per BT-token tile, F32 FMA.
@@ -49,6 +54,7 @@ static __global__ void nemo_bf16win_mm_kernel(const uint8_t * __restrict__ raw,
         return;
     }
     const unsigned lane = threadIdx.x % 32;
+    const unsigned lmask = (1u << lane) - 1u;
     const int32_t blocks_per_row = (int32_t) (padded / 256);
     const int32_t cols32 = (int32_t) cols;
     for (int64_t t0 = 0; t0 < tokens; t0 += BT) {
@@ -58,27 +64,47 @@ static __global__ void nemo_bf16win_mm_kernel(const uint8_t * __restrict__ raw,
         for (int b = 0; b < BT; ++b) { dot[b] = 0.0f; xp[b] = x + (t0 + b) * cols; }
         for (int32_t blk_rel = 0; blk_rel < blocks_per_row; ++blk_rel) {
             const int32_t blk = (int32_t) row * blocks_per_row + blk_rel;
-            uint32_t cursor = offsets[blk];
             const uint8_t * c = codes + blk * 96 + lane;
             const uint8_t * raw_blk = raw + blk * 256 + lane;
-            const uint32_t bits = c[0] | (c[32] << 8) | (c[64] << 16);
+            const uint32_t bits = __ldcs(c) | ((uint32_t) __ldcs(c + 32) << 8) | ((uint32_t) __ldcs(c + 64) << 16);
             const int32_t col0 = blk_rel * 256;
+            const bool any_esc = __any_sync(~0u, nemo_has_escape_swar(bits));
+            if (!any_esc) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int32_t col = col0 + 32 * i + (int32_t) lane;
-                const unsigned code = (bits >> (3 * i)) & 7;
-                const unsigned mask = __ballot_sync(~0u, code == 7);
-                const unsigned pos = cursor + __popc(mask & ((1u << lane) - 1));
-                const unsigned e = code == 7 ? escapes[pos] : base + code;
-                const unsigned sm = raw_blk[32 * i];
-                cursor += __popc(mask);
-                if (kNoPad || col < cols32) {
-                    const uint32_t v = ((sm & 128) << 8) | (e << 7) | (sm & 127);
-                    const float w = __uint_as_float(v << 16);
+                for (int i = 0; i < 8; ++i) {
+                    const int32_t col = col0 + 32 * i + (int32_t) lane;
+                    const unsigned e = base + ((bits >> (3 * i)) & 7u);
+                    const unsigned sm = __ldcs(raw_blk + 32 * i);
+                    if (kNoPad || col < cols32) {
+                        const uint32_t v = ((sm & 128u) << 8) | (e << 7) | (sm & 127u);
+                        const float w = __uint_as_float(v << 16);
 #pragma unroll
-                    for (int b = 0; b < BT; ++b) {
-                        if (t0 + b < tokens) {
-                            dot[b] = fmaf(w, xp[b][col], dot[b]);
+                        for (int b = 0; b < BT; ++b) {
+                            if (t0 + b < tokens) {
+                                dot[b] = fmaf(w, __ldg(xp[b] + col), dot[b]);
+                            }
+                        }
+                    }
+                }
+            } else {
+                uint32_t cursor = __ldcs(offsets + blk);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int32_t col = col0 + 32 * i + (int32_t) lane;
+                    const unsigned code = (bits >> (3 * i)) & 7u;
+                    const unsigned mask = __ballot_sync(~0u, code == 7u);
+                    const unsigned pos = cursor + __popc(mask & lmask);
+                    const unsigned e = code == 7u ? escapes[pos] : base + code;
+                    const unsigned sm = __ldcs(raw_blk + 32 * i);
+                    cursor += __popc(mask);
+                    if (kNoPad || col < cols32) {
+                        const uint32_t v = ((sm & 128u) << 8) | (e << 7) | (sm & 127u);
+                        const float w = __uint_as_float(v << 16);
+#pragma unroll
+                        for (int b = 0; b < BT; ++b) {
+                            if (t0 + b < tokens) {
+                                dot[b] = fmaf(w, __ldg(xp[b] + col), dot[b]);
+                            }
                         }
                     }
                 }
@@ -106,26 +132,38 @@ static __global__ void nemo_bf16win_mv_kernel(const uint8_t * __restrict__ raw,
         return;
     }
     const unsigned lane = threadIdx.x % 32;
+    const unsigned lmask = (1u << lane) - 1u;
     const int blocks_per_row = cols / 256;
     float dot = 0.0f;
 #pragma unroll 1
     for (int j = 0; j < blocks_per_row; ++j) {
         const int blk = row * blocks_per_row + j;
-        const unsigned cursor = offsets[blk];
         const uint8_t * c = codes + blk * 96 + lane;
         const uint8_t * r = raw + blk * 256 + lane;
-        const unsigned bits = c[0] | (c[32] << 8) | (c[64] << 16);
-        unsigned offset = 0;
+        const unsigned bits = __ldcs(c) | ((unsigned) __ldcs(c + 32) << 8) | ((unsigned) __ldcs(c + 64) << 16);
+        const bool any_esc = __any_sync(~0u, nemo_has_escape_swar(bits));
+        if (!any_esc) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const unsigned code = (bits >> (3 * i)) & 7;
-            const unsigned mask = __ballot_sync(~0u, code == 7);
-            const unsigned pos = offset + __popc(mask & ((1u << lane) - 1));
-            const unsigned e = code == 7 ? escapes[cursor + pos] : base + code;
-            const unsigned sm = r[32 * i];
-            offset += __popc(mask);
-            const unsigned v = ((sm & 128) << 24) | (e << 23) | ((sm & 127) << 16);
-            dot = fmaf(__uint_as_float(v), x[j * 256 + 32 * i + lane], dot);
+            for (int i = 0; i < 8; ++i) {
+                const unsigned e = base + ((bits >> (3 * i)) & 7u);
+                const unsigned sm = __ldcs(r + 32 * i);
+                const unsigned v = ((sm & 128u) << 24) | (e << 23) | ((sm & 127u) << 16);
+                dot = fmaf(__uint_as_float(v), __ldg(x + j * 256 + 32 * i + lane), dot);
+            }
+        } else {
+            const unsigned cursor = __ldcs(offsets + blk);
+            unsigned offset = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const unsigned code = (bits >> (3 * i)) & 7u;
+                const unsigned mask = __ballot_sync(~0u, code == 7u);
+                const unsigned pos = offset + __popc(mask & lmask);
+                const unsigned e = code == 7u ? escapes[cursor + pos] : base + code;
+                const unsigned sm = __ldcs(r + 32 * i);
+                offset += __popc(mask);
+                const unsigned v = ((sm & 128u) << 24) | (e << 23) | ((sm & 127u) << 16);
+                dot = fmaf(__uint_as_float(v), __ldg(x + j * 256 + 32 * i + lane), dot);
+            }
         }
     }
     for (int i = 16; i > 0; i >>= 1) {
@@ -145,16 +183,13 @@ static __device__ __forceinline__ void nemo_window_block(const uint8_t * __restr
     const unsigned c0 = __ldcs(c);
     const unsigned c1 = __ldcs(c + 32);
     const unsigned c2 = __ldcs(c + 64);
-    unsigned cursor = __ldcs(offsets + block);
     unsigned sm[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         sm[i] = __ldcs(r + 32 * i);
     }
     const unsigned bits = c0 | (c1 << 8) | (c2 << 16);
-    const bool any_esc = __any_sync(~0u,
-        ((bits & 7u) == 7u) | (((bits >> 3) & 7u) == 7u) | (((bits >> 6) & 7u) == 7u) | (((bits >> 9) & 7u) == 7u) |
-        (((bits >> 12) & 7u) == 7u) | (((bits >> 15) & 7u) == 7u) | (((bits >> 18) & 7u) == 7u) | (((bits >> 21) & 7u) == 7u));
+    const bool any_esc = __any_sync(~0u, nemo_has_escape_swar(bits));
     if (!any_esc) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -163,6 +198,8 @@ static __device__ __forceinline__ void nemo_window_block(const uint8_t * __restr
         }
         return;
     }
+    // Deferred past the escape-free fast path so escape-free blocks skip loading offsets[block].
+    unsigned cursor = __ldcs(offsets + block);
     const unsigned lmask = (1u << lane) - 1u;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -202,6 +239,7 @@ static __global__ void nemo_window_native_mv(const uint8_t * __restrict__ raw, c
             }
         }
     }
+#ifdef BEL_NEMO_WINDOW_EXACT_MMVF_ORDER
 #pragma unroll
     for (int i = 0; i < warps; ++i) {
         sums[i] = warp_reduce_sum(sums[i]);
@@ -209,6 +247,14 @@ static __global__ void nemo_window_native_mv(const uint8_t * __restrict__ raw, c
     if (lane == 0) {
         dst[row] = ((sums[0] + sums[4]) + (sums[2] + sums[6])) + ((sums[1] + sums[5]) + (sums[3] + sums[7]));
     }
+#else
+    // Collapse the 8 per-lane accumulators before a single 5-shuffle warp reduction (8x fewer shuffles).
+    float total = ((sums[0] + sums[4]) + (sums[2] + sums[6])) + ((sums[1] + sums[5]) + (sums[3] + sums[7]));
+    total = warp_reduce_sum(total);
+    if (lane == 0) {
+        dst[row] = total;
+    }
+#endif
 }
 
 static __global__ void nemo_window_unpack(const uint8_t * raw, const uint8_t * codes, const uint32_t * offsets,

@@ -966,13 +966,16 @@ static bool ggml_cuda_match_moe_weighted_reduction(
         return false;
     }
 
-    std::vector<ggml_op> ops(node_count, GGML_OP_VIEW);
+    ggml_op ops[2 * MOE_WEIGHTED_REDUCTION_MAX_EXPERTS + 2];
+    for (int k = 0; k < node_count; ++k) {
+        ops[k] = GGML_OP_VIEW;
+    }
     ops[0] = GGML_OP_MUL;
     if (mul_count == 2) {
         ops[1] = GGML_OP_MUL;
     }
-    std::vector<const ggml_tensor *> views;
-    views.reserve(n_expert_used);
+    const ggml_tensor * views[MOE_WEIGHTED_REDUCTION_MAX_EXPERTS];
+    int n_views = 0;
     const ggml_tensor * previous = nullptr;
     int n_adds = 0;
     for (int offset = mul_count; offset < node_count; ++offset) {
@@ -980,7 +983,7 @@ static bool ggml_cuda_match_moe_weighted_reduction(
         ops[offset] = candidate->op;
 
         if (candidate->op == GGML_OP_VIEW) {
-            const int expert = (int) views.size();
+            const int expert = n_views;
             if (expert >= n_expert_used || candidate->src[0] != weighted || candidate->view_src != weighted ||
                     candidate->type != GGML_TYPE_F32 || candidate->ne[0] != weighted->ne[0] ||
                     candidate->ne[1] != n_tokens || candidate->ne[2] != 1 || candidate->ne[3] != 1 ||
@@ -988,11 +991,11 @@ static bool ggml_cuda_match_moe_weighted_reduction(
                     candidate->view_offs != (size_t) expert * weighted->nb[1]) {
                 return false;
             }
-            views.push_back(candidate);
+            views[n_views++] = candidate;
             continue;
         }
 
-        if (candidate->op != GGML_OP_ADD || views.size() < 2 || n_adds + 1 >= (int) views.size()) {
+        if (candidate->op != GGML_OP_ADD || n_views < 2 || n_adds + 1 >= n_views) {
             return false;
         }
         const ggml_tensor * lhs = n_adds == 0 ? views[0] : previous;
@@ -1004,7 +1007,7 @@ static bool ggml_cuda_match_moe_weighted_reduction(
         ++n_adds;
     }
 
-    if ((int) views.size() != n_expert_used || n_adds != n_expert_used - 1 || previous == nullptr) {
+    if (n_views != n_expert_used || n_adds != n_expert_used - 1 || previous == nullptr) {
         return false;
     }
     if (!ggml_is_contiguous(previous) || previous->ne[0] != weighted->ne[0] ||
@@ -1013,7 +1016,7 @@ static bool ggml_cuda_match_moe_weighted_reduction(
     }
 
     const int output_idx = node_idx + node_count - 1;
-    if (!ggml_can_fuse_subgraph(cgraph, node_idx, node_count, ops.data(), &output_idx, 1)) {
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, node_count, ops, &output_idx, 1)) {
         return false;
     }
 
@@ -2168,10 +2171,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             cgraph->nodes[i]->op == GGML_OP_ARGSORT) {
         ggml_cuda_topk_moe_args args;
         const bool              can_fuse = ggml_cuda_topk_moe_fusion(cgraph, i, args);
-        std::vector<ggml_op>    ops;
-        ops.reserve(13);  // max ops; avoids gcc -Wstringop-overflow false positive
 
         if (can_fuse) {
+            ggml_op ops[32];
+            int     n_ops = 0;
+            auto push_op = [&](ggml_op op) { ops[n_ops++] = op; };
             const ggml_tensor * logits  = node->src[0];
             ggml_tensor *       weights = nullptr;
             ggml_tensor *       ids     = nullptr;
@@ -2183,59 +2187,69 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 int out_nodes[2];  // nodes which can't be elided
 
                 if (args.sigmoid) {
-                    ops.insert(ops.end(), { GGML_OP_UNARY });
+                    push_op(GGML_OP_UNARY);
                 } else if (args.sqrt_softplus) {
-                    ops.insert(ops.end(), { GGML_OP_UNARY, GGML_OP_SQRT });
+                    push_op(GGML_OP_UNARY);
+                    push_op(GGML_OP_SQRT);
                 } else {
-                    ops.insert(ops.end(), { GGML_OP_SOFT_MAX });
+                    push_op(GGML_OP_SOFT_MAX);
                 }
-                ops.push_back(GGML_OP_RESHAPE);
+                push_op(GGML_OP_RESHAPE);
                 if (args.prob_bias) {
-                    ops.push_back(GGML_OP_ADD);
-                    bias = cgraph->nodes[i + ops.size() - 1]->src[1];
+                    push_op(GGML_OP_ADD);
+                    bias = cgraph->nodes[i + n_ops - 1]->src[1];
                 }
                 if (args.n_groups > 0) {
                     for (const auto & p : topk_moe_group_pattern) {
-                        ops.push_back(p.op);
+                        push_op(p.op);
                     }
                 }
-                ops.insert(ops.end(), { GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS });
-                out_nodes[0] = i + ops.size() - 2;
+                push_op(GGML_OP_ARGSORT);
+                push_op(GGML_OP_VIEW);
+                push_op(GGML_OP_GET_ROWS);
+                out_nodes[0] = i + n_ops - 2;
                 ids = cgraph->nodes[out_nodes[0]];
 
                 if (args.norm) {
-                    ops.insert(ops.end(), { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, args.norm_bias ? GGML_OP_SCALE : GGML_OP_CLAMP,
-                                            GGML_OP_DIV, GGML_OP_RESHAPE });
-                    denom = cgraph->nodes[i + ops.size() - 3];
+                    push_op(GGML_OP_RESHAPE);
+                    push_op(GGML_OP_SUM_ROWS);
+                    push_op(args.norm_bias ? GGML_OP_SCALE : GGML_OP_CLAMP);
+                    push_op(GGML_OP_DIV);
+                    push_op(GGML_OP_RESHAPE);
+                    denom = cgraph->nodes[i + n_ops - 3];
                 }
                 if (args.scale) {
-                    ops.insert(ops.end(), { GGML_OP_SCALE });
-                    scale = cgraph->nodes[i + ops.size() - 1];
+                    push_op(GGML_OP_SCALE);
+                    scale = cgraph->nodes[i + n_ops - 1];
                 }
 
-                weights      = cgraph->nodes[i + ops.size() - 1];
-                out_nodes[1] = i + ops.size() - 1;
+                weights      = cgraph->nodes[i + n_ops - 1];
+                out_nodes[1] = i + n_ops - 1;
 
-                if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
+                if (ggml_can_fuse_subgraph(cgraph, i, n_ops, ops, out_nodes, 2) &&
                         ggml_cuda_should_use_topk_moe(node, logits, weights, ids) &&
-                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, /*is_topk_moe=*/true)) {
+                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_ops, out_nodes, 2, /*is_topk_moe=*/true)) {
                     ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, denom, scale, bias, args);
-                    return ops.size() - 1;
+                    return n_ops - 1;
                 }
             } else if (!args.norm && !args.prob_bias) {
                 //special case gpt-oss, no norm, no bias.
-                ops.insert(ops.end(), { GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS, GGML_OP_RESHAPE,
-                                        GGML_OP_SOFT_MAX, GGML_OP_RESHAPE });
+                push_op(GGML_OP_ARGSORT);
+                push_op(GGML_OP_VIEW);
+                push_op(GGML_OP_GET_ROWS);
+                push_op(GGML_OP_RESHAPE);
+                push_op(GGML_OP_SOFT_MAX);
+                push_op(GGML_OP_RESHAPE);
                 weights                     = cgraph->nodes[i + 5];
                 ids                         = cgraph->nodes[i + 1];
                 const ggml_tensor * softmax = cgraph->nodes[i + 4];
 
                 int out_nodes[2] = { i + 1, i + 5 };
-                if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
+                if (ggml_can_fuse_subgraph(cgraph, i, n_ops, ops, out_nodes, 2) &&
                         ggml_cuda_should_use_topk_moe(softmax, logits, weights, ids) &&
-                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, /*is_topk_moe=*/true)) {
+                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_ops, out_nodes, 2, /*is_topk_moe=*/true)) {
                     ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, denom, scale, bias, args);
-                    return ops.size() - 1;
+                    return n_ops - 1;
                 }
             }
         }
@@ -2712,12 +2726,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 cgraph->nodes[i]->op == GGML_OP_ARGSORT) {
             ggml_cuda_topk_moe_args args;
             const bool              can_fuse = ggml_cuda_topk_moe_fusion(cgraph, i, args);
-            std::vector<ggml_op>    ops;
-            ops.reserve(13);  // max ops; avoids gcc -Wstringop-overflow false positive
 
             const ggml_tensor * node = cgraph->nodes[i];
 
             if (can_fuse) {
+                ggml_op ops[32];
+                int     n_ops = 0;
+                auto push_op = [&](ggml_op op) { ops[n_ops++] = op; };
                 const ggml_tensor * logits  = node->src[0];
                 ggml_tensor *       weights = nullptr;
                 ggml_tensor *       ids     = nullptr;
@@ -2726,41 +2741,50 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                     int out_nodes[2];  // nodes which can't be elided
 
                     if (args.sigmoid) {
-                        ops.insert(ops.end(), { GGML_OP_UNARY });
+                        push_op(GGML_OP_UNARY);
                     } else if (args.sqrt_softplus) {
-                        ops.insert(ops.end(), { GGML_OP_UNARY, GGML_OP_SQRT });
+                        push_op(GGML_OP_UNARY);
+                        push_op(GGML_OP_SQRT);
                     } else {
-                        ops.insert(ops.end(), { GGML_OP_SOFT_MAX });
+                        push_op(GGML_OP_SOFT_MAX);
                     }
-                    const int i_probs = i + (int) ops.size() - 1;  // last node of the gating activation
+                    const int i_probs = i + n_ops - 1;  // last node of the gating activation
 
                     if (args.prob_bias) {
-                        ops.insert(ops.end(), { GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_ARGSORT, GGML_OP_VIEW,
-                                                GGML_OP_GET_ROWS });
+                        push_op(GGML_OP_RESHAPE);
+                        push_op(GGML_OP_ADD);
+                        push_op(GGML_OP_ARGSORT);
+                        push_op(GGML_OP_VIEW);
+                        push_op(GGML_OP_GET_ROWS);
                         out_nodes[0] = i_probs + 4;
                     } else {
-                        ops.insert(ops.end(), { GGML_OP_RESHAPE, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS });
+                        push_op(GGML_OP_RESHAPE);
+                        push_op(GGML_OP_ARGSORT);
+                        push_op(GGML_OP_VIEW);
+                        push_op(GGML_OP_GET_ROWS);
                         out_nodes[0] = i_probs + 3;
                     }
                     ids = cgraph->nodes[out_nodes[0]];
 
                     if (args.norm) {
-                        ops.insert(ops.end(), { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS,
-                                                args.norm_bias ? GGML_OP_SCALE : GGML_OP_CLAMP, GGML_OP_DIV,
-                                                GGML_OP_RESHAPE });
+                        push_op(GGML_OP_RESHAPE);
+                        push_op(GGML_OP_SUM_ROWS);
+                        push_op(args.norm_bias ? GGML_OP_SCALE : GGML_OP_CLAMP);
+                        push_op(GGML_OP_DIV);
+                        push_op(GGML_OP_RESHAPE);
                     }
                     if (args.scale) {
-                        ops.insert(ops.end(), { GGML_OP_SCALE });
+                        push_op(GGML_OP_SCALE);
                     }
 
-                    weights      = cgraph->nodes[i + ops.size() - 1];
-                    out_nodes[1] = i + ops.size() - 1;
+                    weights      = cgraph->nodes[i + n_ops - 1];
+                    out_nodes[1] = i + n_ops - 1;
 
-                    if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
+                    if (ggml_can_fuse_subgraph(cgraph, i, n_ops, ops, out_nodes, 2) &&
                             ggml_cuda_should_use_topk_moe(node, logits, weights, ids)) {
 
-                        add_alloc_deps(i, i + ops.size());
-                        i += ops.size() - 1;
+                        add_alloc_deps(i, i + n_ops);
+                        i += n_ops - 1;
                     }
                 }
             }

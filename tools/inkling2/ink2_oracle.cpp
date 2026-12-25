@@ -1109,32 +1109,39 @@ struct ConveyorRuntime::Impl {
                 }
             }
         }
-        std::sort(cands, cands + nc, [](const Cand & a, const Cand & b) { return a.score > b.score; });
+        auto score_desc = [](const Cand & a, const Cand & b) { return a.score > b.score; };
+        int sorted_upto = std::min(nc, ORACLE_PF_MAX * 2);
+        if (sorted_upto > 0) {
+            std::partial_sort(cands, cands + sorted_upto, cands + nc, score_desc);
+        }
 
-        std::vector<Cand> chosen;
-        chosen.reserve(ORACLE_PF_MAX);
+        Cand chosen[ORACLE_PF_MAX];
+        int out_n = 0;
         int per_l[ORACLE_NL] = {};
         size_t bytes = 0, mx_bytes = 0;
         const size_t max_mx = (coda_side && cfg.max_coda_mx_bytes > 0) ? cfg.max_coda_mx_bytes : max_bytes;
         if (pred_out) std::memset(pred_out, 0, ORACLE_NL * ORACLE_NE);
-        for (int i = 0; i < nc && (int) chosen.size() < ORACLE_PF_MAX; ++i) {
+        for (int i = 0; i < nc && out_n < ORACLE_PF_MAX; ++i) {
+            if (i == sorted_upto) {
+                std::sort(cands + sorted_upto, cands + nc, score_desc);
+                sorted_upto = nc;
+            }
             const int li = cands[i].li;
             const bool is_mx = coda_side && li >= 2;
             const size_t eb = is_mx ? MX_BYTES_CONST : NV_BYTES_CONST;
             const int lcap = coda_side ? (is_mx ? cfg.max_coda_mx_per_l : cfg.max_coda_nv_per_l) : cfg.max_pre_per_l;
             if (per_l[li] >= lcap || bytes + eb > max_bytes) continue;
             if (is_mx && mx_bytes + eb > max_mx) continue;
-            chosen.push_back(cands[i]);
+            chosen[out_n++] = cands[i];
             if (pred_out) pred_out[li * ORACLE_NE + cands[i].e] = 1;
             ++per_l[li];
             bytes += eb;
             if (is_mx) mx_bytes += eb;
         }
         // Emit selected candidates in earliest-deadline layer order to maximize overlapped hits
-        std::sort(chosen.begin(), chosen.end(), [](const Cand & a, const Cand & b) {
+        std::sort(chosen, chosen + out_n, [](const Cand & a, const Cand & b) {
             return a.li != b.li ? (a.li < b.li) : (a.p_any > b.p_any);
         });
-        const int out_n = (int) chosen.size();
         const int l_off = coda_side ? 18 : 0;
         for (int i = 0; i < out_n; ++i) {
             plan.cand_key[i] = (uint16_t) ((l_off + chosen[i].li) * ORACLE_NE + chosen[i].e);
