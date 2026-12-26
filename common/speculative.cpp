@@ -82,7 +82,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
-    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
+    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
+    {"sam",            COMMON_SPECULATIVE_TYPE_SAM}
 };
 
 static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
@@ -2518,6 +2519,242 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     }
 };
 
+// O(1) online Suffix Automaton (SAM) exact self-speculative drafter.
+// Matches arbitrary-length longest prior suffixes in O(1) amortized time per token (0 VRAM)
+// with adaptive draft length by match_len:
+//   match_len < min_match (default 3) -> 0 tokens (avoids noisy RP/offloaded-MoE verify passes)
+//   match_len == 3..5                 -> 2..4 tokens (match_len - 1, capped at n_max)
+//   match_len >= 6                    -> n_max tokens
+struct common_speculative_impl_sam : public common_speculative_impl {
+    struct sam_state {
+        int32_t len    = 0;
+        int32_t link   = -1;
+        int32_t endpos = -1;
+        std::vector<std::pair<llama_token, int32_t>> edges;
+    };
+
+    struct sam_seq {
+        std::vector<sam_state>   nodes;
+        std::vector<llama_token> history;
+        int32_t last_state  = 0;
+        int32_t match_state = 0;
+        int32_t match_len   = 0;
+
+        sam_seq() { reset(); }
+
+        void reset(size_t reserve_tok = 4096) {
+            nodes.clear();
+            nodes.reserve(reserve_tok * 2 + 16);
+            history.clear();
+            history.reserve(reserve_tok);
+            nodes.push_back(sam_state{0, -1, -1, {}});
+            last_state  = 0;
+            match_state = 0;
+            match_len   = 0;
+        }
+
+        inline int32_t find_edge(int32_t st, llama_token tok) const {
+            for (const auto & kv : nodes[st].edges) {
+                if (kv.first == tok) {
+                    return kv.second;
+                }
+            }
+            return -1;
+        }
+
+        inline void set_edge(int32_t st, llama_token tok, int32_t target) {
+            for (auto & kv : nodes[st].edges) {
+                if (kv.first == tok) {
+                    kv.second = target;
+                    return;
+                }
+            }
+            nodes[st].edges.emplace_back(tok, target);
+        }
+
+        void push_token(llama_token tok) {
+            // Advance live matcher on existing automaton before extending
+            int32_t ms = match_state;
+            int32_t ml = match_len;
+            while (ms > 0 && find_edge(ms, tok) < 0) {
+                ms = nodes[ms].link;
+                ml = nodes[ms].len;
+            }
+            const int32_t nxt = find_edge(ms, tok);
+            if (nxt >= 0) {
+                match_state = nxt;
+                match_len   = ml + 1;
+            } else {
+                match_state = 0;
+                match_len   = 0;
+            }
+
+            const int32_t pos = (int32_t) history.size();
+            history.push_back(tok);
+            extend(tok, pos);
+        }
+
+        void extend(llama_token tok, int32_t pos) {
+            const int32_t cur = (int32_t) nodes.size();
+            nodes.push_back(sam_state{nodes[last_state].len + 1, 0, pos, {}});
+
+            int32_t p = last_state;
+            while (p >= 0 && find_edge(p, tok) < 0) {
+                set_edge(p, tok, cur);
+                p = nodes[p].link;
+            }
+
+            if (p == -1) {
+                nodes[cur].link = 0;
+            } else {
+                const int32_t q = find_edge(p, tok);
+                if (nodes[p].len + 1 == nodes[q].len) {
+                    nodes[cur].link = q;
+                } else {
+                    const int32_t clone = (int32_t) nodes.size();
+                    nodes.push_back(sam_state{
+                        nodes[p].len + 1,
+                        nodes[q].link,
+                        nodes[q].endpos,
+                        nodes[q].edges
+                    });
+                    while (p >= 0 && find_edge(p, tok) == q) {
+                        set_edge(p, tok, clone);
+                        p = nodes[p].link;
+                    }
+                    nodes[q].link   = clone;
+                    nodes[cur].link = clone;
+                }
+            }
+
+            // Bounded ancestor recency refresh (amortized O(1))
+            int32_t u = nodes[cur].link;
+            for (int hop = 0; hop < 16 && u > 0; ++hop) {
+                nodes[u].endpos = pos;
+                u = nodes[u].link;
+            }
+
+            last_state = cur;
+        }
+
+        // Read-only probe of pending token id_last without mutating automaton state
+        void probe_and_draft(llama_token id_last, int32_t min_match, int32_t n_max_draft, llama_tokens & out) const {
+            out.clear();
+            if (n_max_draft <= 0 || history.empty()) {
+                return;
+            }
+
+            int32_t ms = match_state;
+            int32_t ml = match_len;
+            while (ms > 0 && find_edge(ms, id_last) < 0) {
+                ms = nodes[ms].link;
+                ml = nodes[ms].len;
+            }
+            const int32_t nxt = find_edge(ms, id_last);
+            if (nxt < 0) {
+                return;
+            }
+            ms = nxt;
+            ml += 1;
+
+            const int32_t hist_len = (int32_t) history.size();
+            int32_t endpos = nodes[ms].endpos;
+            int32_t eff_ml = ml;
+
+            // Ensure continuation token history[endpos + 1] exists strictly before current end
+            if (endpos < 0 || endpos + 1 >= hist_len) {
+                int32_t u = nodes[ms].link;
+                endpos = -1;
+                eff_ml = 0;
+                while (u > 0) {
+                    if (nodes[u].endpos >= 0 && nodes[u].endpos + 1 < hist_len) {
+                        endpos = nodes[u].endpos;
+                        eff_ml = nodes[u].len;
+                        break;
+                    }
+                    u = nodes[u].link;
+                }
+            }
+
+            if (eff_ml < min_match || endpos < 0) {
+                return;
+            }
+
+            // Adaptive draft length by suffix match length:
+            //   match_len < 3 -> 0 (above)
+            //   match_len 3..5 -> 2..4 (eff_ml - 1)
+            //   match_len >= 6 -> n_max_draft
+            const int32_t want = (eff_ml >= 6) ? n_max_draft : std::min(n_max_draft, eff_ml - 1);
+            const int32_t start = endpos + 1;
+            const int32_t avail = hist_len - start;
+            const int32_t take  = std::min(want, avail);
+            if (take <= 0) {
+                return;
+            }
+
+            out.resize(take);
+            for (int32_t i = 0; i < take; ++i) {
+                out[i] = history[start + i];
+            }
+        }
+    };
+
+    common_params_speculative_sam params;
+    std::vector<sam_seq> seqs;
+
+    common_speculative_impl_sam(
+            const common_params_speculative & params_all,
+            uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_SAM, n_seq, std::max(1, params_all.sam.n_max))
+        , params(params_all.sam)
+        , seqs(n_seq)
+    {
+        SPC_TRC("%s", "adding speculative implementation 'sam'\n");
+        SPC_TRC("- n_max=%d, min_match=%d\n", this->params.n_max, this->params.min_match);
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        auto & seq = seqs[seq_id];
+        seq.reset(std::max<size_t>(4096, prompt.size() * 2));
+        for (llama_token tok : prompt) {
+            seq.push_token(tok);
+        }
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        assert(dparams.size() == n_seq);
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting || dp.prompt == nullptr || dp.result == nullptr) {
+                continue;
+            }
+
+            auto & seq = seqs[seq_id];
+            const auto & prompt = *dp.prompt;
+
+            // Sync newly committed tokens into the per-sequence SAM (handle reset/truncation safely)
+            if (prompt.size() < seq.history.size() ||
+                (!seq.history.empty() && prompt[seq.history.size() - 1] != seq.history.back())) {
+                seq.reset(std::max<size_t>(4096, prompt.size() * 2));
+            }
+            for (size_t i = seq.history.size(); i < prompt.size(); ++i) {
+                seq.push_token(prompt[i]);
+            }
+
+            seq.probe_and_draft(dp.id_last, params.min_match, n_max, *dp.result);
+        }
+    }
+
+    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
+        // Committed tokens are synced lazily from dp.prompt on the next draft() call.
+    }
+};
+
 struct common_speculative_impl_ngram_map_k : public common_speculative_impl {
     // n_seq configs
     std::vector<common_ngram_map> config;
@@ -2965,6 +3202,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
+        case COMMON_SPECULATIVE_TYPE_SAM:            return "sam";
         default:                                     return "unknown";
     }
 }
@@ -3067,6 +3305,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                 n_max = std::max(n_max, (int32_t) 8);
+                break;
+            case COMMON_SPECULATIVE_TYPE_SAM:
+                n_max = std::max(n_max, std::max(0, spec->sam.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NONE:
             case COMMON_SPECULATIVE_TYPE_COUNT:
@@ -3374,10 +3615,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_SAM);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
@@ -3489,6 +3731,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(create_state_ngram_cache(config, n_seq));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_SAM: {
+                impls.push_back(std::make_unique<common_speculative_impl_sam>(config.params, n_seq));
+                break;
+            }
             default:
                 break;
         }
@@ -3508,6 +3754,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+            case COMMON_SPECULATIVE_TYPE_SAM:
                 return false;
             default:
                 return true;

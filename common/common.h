@@ -187,6 +187,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_SAM,            // O(1) online suffix automaton with adaptive match-length drafting
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -394,6 +395,11 @@ struct common_params_speculative_ngram_cache {
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
 };
 
+struct common_params_speculative_sam {
+    int32_t n_max     = 8; // max draft tokens when suffix match_len >= 6
+    int32_t min_match = 3; // suppress drafting when match_len < min_match (avoids noisy RP verify passes)
+};
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
@@ -409,6 +415,7 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_map_k4v;
 
     common_params_speculative_ngram_cache ngram_cache;
+    common_params_speculative_sam         sam;
 
     bool has_dft() const {
         return !draft.mparams.empty();
@@ -459,6 +466,9 @@ struct common_params_speculative {
         }
         if (has(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE)) {
             auto_n = std::max(auto_n, 8u); // fixed draft length in create_state_ngram_cache
+        }
+        if (has(COMMON_SPECULATIVE_TYPE_SAM)) {
+            auto_n = std::max(auto_n, (uint32_t) std::max(0, sam.n_max));
         }
         return rs_seq_override > 0 ? rs_seq_override : auto_n;
     }
