@@ -245,6 +245,7 @@ std::vector<std::string> server_model_output_modalities(common_decision_type dec
         case COMMON_DECISION_TYPE_LFM2_D1_OMNI:
         case COMMON_DECISION_TYPE_H2O_LIGHTNING:
         case COMMON_DECISION_TYPE_MINICPM_OCR_JEV:
+        case COMMON_DECISION_TYPE_SENSENOVA_DECISION:
         case COMMON_DECISION_TYPE_LFM3_D1:
         case COMMON_DECISION_TYPE_LFM3_D1_OMNI:
         case COMMON_DECISION_TYPE_CLEF_OMNI:
@@ -1170,8 +1171,11 @@ server_tokens process_mtmd_prompt(
             videos.emplace_back(out.video_ctx);
         }
     }
-    // process prompt
-    std::vector<server_tokens> inputs;
+    return tokenize_mtmd_bitmaps(mctx, prompt, bitmaps.c_ptr());
+}
+
+server_tokens tokenize_mtmd_bitmaps(mtmd_context * mctx, const std::string & prompt,
+                                    const std::vector<const mtmd_bitmap *> & bitmaps) {
     // multimodal
     mtmd_input_text inp_txt = {
         prompt.data(),
@@ -1180,12 +1184,11 @@ server_tokens process_mtmd_prompt(
         /* parse_special */ true,
     };
     mtmd::input_chunks chunks(mtmd_input_chunks_init());
-    auto bitmaps_c_ptr = bitmaps.c_ptr();
     int32_t tokenized = mtmd_tokenize(mctx,
                                       chunks.ptr.get(),
                                       &inp_txt,
-                                      bitmaps_c_ptr.data(),
-                                      bitmaps_c_ptr.size());
+                                      bitmaps.data(),
+                                      bitmaps.size());
     if (tokenized != 0) {
         throw std::runtime_error("Failed to tokenize prompt");
     }

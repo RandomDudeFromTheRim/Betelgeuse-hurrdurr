@@ -2831,14 +2831,14 @@ public:
 
         vocab = llama_model_get_vocab(model_tgt);
 
+        n_ctx = llama_n_ctx(ctx_tgt);
+
         try {
-            decision.init(model_tgt);
+            decision.init(model_tgt, n_ctx);
         } catch (const std::exception & e) {
             SRV_ERR("failed to init decision model: %s\n", e.what());
             return false;
         }
-
-        n_ctx = llama_n_ctx(ctx_tgt);
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
 
@@ -4242,7 +4242,27 @@ public:
 
         const auto & decision = slot.task->decision;
 
-        if (decision.pooled) {
+        if (!decision.span_types.empty() && (decision.span_types.front() == LLAMA_POOL_SPAN_TYPE_BBOX_COORD ||
+                                             decision.span_types.front() == LLAMA_POOL_SPAN_TYPE_TIME_COORD)) {
+            float confidence = 0;
+            for (size_t i = 0; i < decision.span_types.size(); ++i) {
+                const float * pair = llama_get_embeddings_pool_span(slot.ctx_tgt, i + 1);
+                if (!pair) {
+                    send_error(slot, "missing localization output", ERROR_TYPE_SERVER);
+                    return;
+                }
+                res->scores.push_back(pair[0]);
+                confidence = pair[1];
+            }
+            res->scores.push_back(confidence);
+        } else if (decision.pooled_classes > 0) {
+            const float * embd = llama_get_embeddings_seq(slot.ctx_tgt, slot.id);
+            if (embd == nullptr || decision.pooled_classes > llama_model_n_embd_out(model_tgt)) {
+                send_error(slot, "failed to get the class scores", ERROR_TYPE_SERVER);
+                return;
+            }
+            res->scores.assign(embd, embd + decision.pooled_classes);
+        } else if (decision.pooled) {
             const float * embd = llama_get_embeddings_seq(slot.ctx_tgt, slot.id);
             if (embd == nullptr) {
                 send_error(slot, "failed to get the class scores", ERROR_TYPE_SERVER);
@@ -9609,7 +9629,8 @@ void server_routes::init_routes() {
         }
 
         const json body = json::parse(req.body);
-        const auto questions = decision.parse_questions(body, meta->has_inp_audio);
+        auto questions = decision.parse_questions(body, meta->has_inp_audio);
+        decision.attach_video(body, ctx_server.mctx, ctx_server.init_opt, questions);
         const size_t set_size = decision.set_size(questions);
 
         std::vector<raw_buffer> files;

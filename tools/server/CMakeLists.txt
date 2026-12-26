@@ -66,6 +66,11 @@ if (LLAMA_BUILD_INKLING2_ENGINE)
     target_compile_definitions(${TARGET} PRIVATE LLAMA_BUILD_INKLING2_ENGINE)
 endif()
 
+add_executable(sensenova-decision-infer sensenova-decision-infer.cpp)
+target_include_directories(sensenova-decision-infer PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tools/mtmd)
+target_compile_features(sensenova-decision-infer PRIVATE cxx_std_17)
+target_link_libraries(sensenova-decision-infer PRIVATE server-context)
+
 # llama-server-impl: server logic, reusable by app
 
 set(TARGET llama-server-impl)

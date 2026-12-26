@@ -162,6 +162,8 @@ enum llama_pool_span_type {
     LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE = 2,
     LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE  = 3,
     LLAMA_POOL_SPAN_TYPE_DECISION_OPTION          = 4, // text of an option
+    LLAMA_POOL_SPAN_TYPE_BBOX_COORD               = 5,
+    LLAMA_POOL_SPAN_TYPE_TIME_COORD               = 6,
 };
 LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch, int32_t span, enum llama_pool_span_type type);
 

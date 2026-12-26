@@ -1,5 +1,8 @@
+#include "../llama-ext.h"
 #include "models.h"
 #include "llama-memory-recurrent.h"
+
+#include <algorithm>
 
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
@@ -54,6 +57,25 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
     // optional projection of the embeddings output
     cls_out   = create_tensor(tn(LLM_TENSOR_CLS_OUT, "weight"), { n_embd, hparams.n_embd_out() }, TENSOR_NOT_REQUIRED);
     cls_out_b = create_tensor(tn(LLM_TENSOR_CLS_OUT, "bias"),   { hparams.n_embd_out() },         TENSOR_NOT_REQUIRED);
+
+    // Read widths from the checkpoint. A present head must have all six tensors.
+    auto load_head = [&](localization_head & head, llm_tensor norm, llm_tensor in, llm_tensor out, int slots) {
+        const auto * meta = ml.get_tensor_meta(tn(in, "weight").str().c_str());
+        if (!meta) {
+            return;
+        }
+        const int64_t width = meta->ne[1];
+        head.norm   = create_tensor(tn(norm, "weight"), {n_embd}, 0);
+        head.norm_b = create_tensor(tn(norm, "bias"),   {n_embd}, 0);
+        head.in     = create_tensor(tn(in, "weight"),   {slots * n_embd, width}, 0);
+        head.in_b   = create_tensor(tn(in, "bias"),     {width}, 0);
+        head.out    = create_tensor(tn(out, "weight"),  {width, 1}, 0);
+        head.out_b  = create_tensor(tn(out, "bias"),    {1}, 0);
+    };
+    load_head(bbox,         LLM_TENSOR_DECISION_BBOX_NORM,         LLM_TENSOR_DECISION_BBOX_IN,         LLM_TENSOR_DECISION_BBOX_OUT,         1);
+    load_head(bbox_quality, LLM_TENSOR_DECISION_BBOX_QUALITY_NORM, LLM_TENSOR_DECISION_BBOX_QUALITY_IN, LLM_TENSOR_DECISION_BBOX_QUALITY_OUT, 4);
+    load_head(time,         LLM_TENSOR_DECISION_TIME_NORM,         LLM_TENSOR_DECISION_TIME_IN,         LLM_TENSOR_DECISION_TIME_OUT,         1);
+    load_head(time_quality, LLM_TENSOR_DECISION_TIME_QUALITY_NORM, LLM_TENSOR_DECISION_TIME_QUALITY_IN, LLM_TENSOR_DECISION_TIME_QUALITY_OUT, 2);
 
     auto load_block_trunk = [&](int il, int flags) {
         auto & layer = layers[il];
@@ -225,6 +247,39 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
+
+    // The server emits one single-token span per coordinate, in prompt order.
+    // Pooling LAST supplies the selected hidden row index for each span.
+    const auto spans = llm_graph_pooling_spans(cparams, ubatch);
+    if (!spans.empty() && (spans[0].type == LLAMA_POOL_SPAN_TYPE_BBOX_COORD ||
+                           spans[0].type == LLAMA_POOL_SPAN_TYPE_TIME_COORD)) {
+        const bool box = spans[0].type == LLAMA_POOL_SPAN_TYPE_BBOX_COORD;
+        const int slots = box ? 4 : 2;
+        const auto & coord = box ? model.bbox : model.time;
+        const auto & quality = box ? model.bbox_quality : model.time_quality;
+        if (!coord.in || !quality.in || (int) spans.size() != slots || ubatch.n_seqs_unq != 1 ||
+            cur->ne[1] != ubatch.n_tokens || !std::all_of(spans.begin(), spans.end(), [&](const llama_ubatch_span & s) {
+                return s.type == spans.front().type && s.end == s.start + 1;
+            })) {
+            throw std::runtime_error("invalid localization spans or missing localization tensors");
+        }
+        auto * indices = ggml_view_1d(ctx0, build_inp_cls(), slots, 0);
+        auto * states = ggml_get_rows(ctx0, cur, indices);
+        auto predict = [&](const llama_model::localization_head & head, bool flatten) {
+            auto * x = ggml_norm(ctx0, states, 1e-5f);
+            x = ggml_add(ctx0, ggml_mul(ctx0, x, head.norm), head.norm_b);
+            if (flatten) {
+                x = ggml_reshape_2d(ctx0, x, n_embd * slots, 1);
+            }
+            x = ggml_silu(ctx0, ggml_add(ctx0, build_lora_mm(head.in, x), head.in_b));
+            x = ggml_add(ctx0, build_lora_mm(head.out, x), head.out_b);
+            return ggml_sigmoid(ctx0, x);
+        };
+        auto * coords = predict(coord, false);
+        auto * confidence = predict(quality, true);
+        res->t_embd_span = ggml_concat(ctx0, coords, ggml_repeat(ctx0, confidence, coords), 0);
+        ggml_build_forward_expand(gf, res->t_embd_span);
+    }
 
     if (model.cls_out) {
         ggml_tensor * embd = build_lora_mm(model.cls_out, cur);

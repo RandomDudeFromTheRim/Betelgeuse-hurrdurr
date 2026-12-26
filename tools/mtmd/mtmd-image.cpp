@@ -1,4 +1,5 @@
 #include "mtmd-image.h"
+#include "mtmd.h"
 
 #include <algorithm>
 #include <cmath>
@@ -510,6 +511,18 @@ private:
         return true;
     }
 };
+
+mtmd_bitmap * mtmd_bitmap_resize_bicubic(const mtmd_bitmap * bitmap, uint32_t width, uint32_t height) {
+    const auto * data = mtmd_bitmap_get_data(bitmap);
+    if (!data || !width || !height || mtmd_bitmap_is_audio(bitmap)) {
+        return nullptr;
+    }
+    mtmd_image_u8 src, dst;
+    src.set_size({(int) mtmd_bitmap_get_nx(bitmap), (int) mtmd_bitmap_get_ny(bitmap)}, false);
+    src.cpy_buf({data, data + mtmd_bitmap_get_n_bytes(bitmap)});
+    img_tool::resize(src, dst, {(int) width, (int) height}, RESIZE_ALGO_BICUBIC, PAD_NONE);
+    return mtmd_bitmap_init(width, height, dst.get_ro_buf().data());
+}
 
 
 //

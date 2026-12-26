@@ -13,11 +13,16 @@
 
 #include "mtmd-helper.h"
 #include "mtmd-helper-common.h"
+#include "mtmd-helper-timeline.h"
 
 #include "sheredom/subprocess.h"
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <sstream>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -426,3 +431,119 @@ const mtmd_helper_video_decoder * mtmd_helper_video_decoder_ffmpeg() {
 }
 
 #endif // MTMD_VIDEO
+
+namespace mtmd_helper {
+
+// The input feeder and stdout reader may both block on incomplete media.
+class decode_deadline {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool finished = false;
+    std::thread timer;
+public:
+    decode_deadline(subprocess_s & process, std::chrono::steady_clock::time_point deadline)
+        : timer([this, &process, deadline] {
+            std::unique_lock<std::mutex> lock(mutex);
+            if (!changed.wait_until(lock, deadline, [&] { return finished; })) {
+                subprocess_terminate(&process);
+            }
+        }) {}
+    ~decode_deadline() {
+        { std::lock_guard<std::mutex> lock(mutex); finished = true; }
+        changed.notify_one();
+        timer.join();
+    }
+};
+
+static void read_media_filter(const std::vector<const char *> & args, const std::vector<uint8_t> & input,
+                              int timeout_seconds, const std::function<void(FILE *)> & read_output) {
+    subprocess_handle child;
+    auto argv = args;
+    argv.push_back(nullptr);
+    if (subprocess_create(argv.data(), subprocess_option_search_user_path | subprocess_option_inherit_environment, &child.proc)) {
+        const std::string tool = args.front();
+        throw std::runtime_error("Could not start " + tool + ". Check that '" + tool +
+                                 " -version' runs in this terminal and that the executable is on PATH.");
+    }
+    child.alive = child.created = true;
+    child.start_feeder(input);
+    int code = -1;
+    {
+        decode_deadline timer(child.proc, std::chrono::steady_clock::now() + std::chrono::seconds(timeout_seconds));
+        read_output(child.stdout_pipe());
+        child.feeder.join();
+        subprocess_join(&child.proc, &code);
+    }
+    subprocess_destroy(&child.proc);
+    child.alive = child.created = false;
+    if (code != 0) { throw std::invalid_argument("could not decode complete video"); }
+}
+
+video_timeline probe_timeline(const std::vector<uint8_t> & data, int timeout_seconds) {
+    const auto probe = [&](const char * fields, const char * format) {
+        std::string output;
+        read_media_filter({"ffprobe", "-v", "error", "-protocol_whitelist", "pipe,cache", "-read_ahead_limit", "-1",
+                           "-select_streams", "v:0", "-show_entries", fields, "-of", format, "cache:pipe:0"},
+                          data, timeout_seconds, [&](FILE * stream) {
+            char block[65536];
+            size_t n;
+            while ((n = fread(block, 1, sizeof(block), stream)) > 0) { output.append(block, n); }
+        });
+        return output;
+    };
+    std::istringstream meta(probe("stream=width,height,duration:format=duration", "default=nw=1"));
+    std::string line;
+    video_timeline out;
+    while (std::getline(meta, line)) {
+        if (line.rfind("width=", 0) == 0)  { out.width = std::stoi(line.substr(6)); }
+        if (line.rfind("height=", 0) == 0) { out.height = std::stoi(line.substr(7)); }
+        if (line.rfind("duration=", 0) == 0 && out.duration <= 0 && line.substr(9) != "N/A") {
+            out.duration = std::stod(line.substr(9));
+        }
+    }
+    if (!std::isfinite(out.duration) || out.duration <= 0) { throw std::invalid_argument("invalid video duration"); }
+    std::istringstream pts(probe("frame=best_effort_timestamp_time", "csv=p=0"));
+    while (std::getline(pts, line)) {
+        auto t = line.substr(0, line.find(','));
+        if (!t.empty()) { out.timestamps.push_back(std::stod(t)); }
+    }
+    if (out.timestamps.empty()) { throw std::invalid_argument("video has no presentation timestamps"); }
+    const double origin = out.timestamps.front();
+    for (auto & t : out.timestamps) { t -= origin; }
+    return out;
+}
+
+static std::string select_expression(const std::vector<std::string> & ranges, size_t begin, size_t end) {
+    if (end == begin + 1) { return ranges[begin]; }
+    size_t mid = begin + (end - begin) / 2;
+    return "(" + select_expression(ranges, begin, mid) + "+" + select_expression(ranges, mid, end) + ")";
+}
+
+void decode_timeline_frames(const std::vector<uint8_t> & data, const std::vector<size_t> & indices,
+                            int width, int height, int timeout_seconds, const frame_consumer & consume) {
+    if (indices.empty()) { throw std::invalid_argument("empty video frame selection"); }
+    std::vector<std::string> ranges;
+    for (size_t i = 0; i < indices.size();) {
+        const auto first = indices[i++];
+        auto last = first;
+        while (i < indices.size() && indices[i] == last + 1) { last = indices[i++]; }
+        ranges.push_back(first == last ? "eq(n\\," + std::to_string(first) + ")" :
+                         "between(n\\," + std::to_string(first) + "\\," + std::to_string(last) + ")");
+    }
+    const auto filter = "select=" + select_expression(ranges, 0, ranges.size()) + ",scale=" +
+                        std::to_string(width) + ":" + std::to_string(height) + ":flags=bicubic";
+    read_media_filter({"ffmpeg", "-v", "error", "-threads", "1", "-noautorotate", "-protocol_whitelist", "cache,pipe",
+                       "-read_ahead_limit", "-1", "-i", "cache:pipe:0", "-map", "0:v:0", "-an", "-sn", "-vf", filter.c_str(),
+                       "-vsync", "0", "-threads", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"},
+                      data, timeout_seconds, [&](FILE * stream) {
+        std::vector<uint8_t> pixels(size_t(width) * height * 3);
+        for (size_t i = 0; i < indices.size(); ++i) {
+            if (fread(pixels.data(), 1, pixels.size(), stream) != pixels.size()) {
+                throw std::invalid_argument("video frame count mismatch");
+            }
+            consume(mtmd::bitmap(width, height, pixels.data()));
+        }
+        if (fgetc(stream) != EOF) { throw std::invalid_argument("unexpected trailing video frames"); }
+    });
+}
+} // namespace mtmd_helper

@@ -899,6 +899,13 @@ struct llama_model {
     // classifier
     struct ggml_tensor * cls       = nullptr;
     struct ggml_tensor * cls_b     = nullptr;
+    struct localization_head {
+        ggml_tensor * norm = nullptr, * norm_b = nullptr;
+        ggml_tensor * in   = nullptr, * in_b   = nullptr;
+        ggml_tensor * out  = nullptr, * out_b  = nullptr;
+    };
+    localization_head bbox, bbox_quality, time, time_quality;
+
     struct ggml_tensor * cls_out   = nullptr;
     struct ggml_tensor * cls_out_b = nullptr;
     struct ggml_tensor * cls_norm  = nullptr;

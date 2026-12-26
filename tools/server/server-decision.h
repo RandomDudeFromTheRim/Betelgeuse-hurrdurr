@@ -4,6 +4,7 @@
 #include "server-task.h"
 
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -16,6 +17,8 @@ enum server_decision_question_type {
     SERVER_DECISION_QUESTION_CHOICE,
     SERVER_DECISION_QUESTION_SCORE,
     SERVER_DECISION_QUESTION_NOUL,
+    SERVER_DECISION_QUESTION_BBOX,
+    SERVER_DECISION_QUESTION_TEMPORAL,
 };
 
 struct server_decision_option {
@@ -23,18 +26,58 @@ struct server_decision_option {
     json description; // null if not provided
 };
 
+struct decision_video_config {
+    bool duration_tiers = false;
+    size_t base_frames = 64, max_frames = 64, chunk_frames = 32;
+    size_t visual_tokens = 8192, input_tokens = 10000;
+    double base_seconds = 180, max_seconds = 3600;
+    int max_pixels = 131072, timeout_seconds = 180;
+    int vision_stride = 32;
+    bool expand_cached = false, cached_fallback = true;
+
+    static decision_video_config from_model(const llama_model * model, const std::string & key);
+    size_t target_frames(double duration) const;
+};
+
+struct decision_video_plan {
+    std::vector<size_t> indices;
+    size_t input_tokens = 0;
+};
+
+struct decision_video_files {
+    std::function<raw_buffer(const std::string &)> read;
+    std::function<json(const json &)> cached_origin;
+};
+
+struct server_decision_video {
+    decision_video_config config;
+    raw_buffer encoded;
+    json frames;
+    std::vector<double> timestamps;
+    std::vector<size_t> source_indices;
+    double duration = 0;
+    int width = 0, height = 0;
+    mtmd_helper_init_opt init_opt = {};
+    decision_video_files local;
+
+    decision_video_plan plan(const llama_vocab * vocab, const std::string & prompt) const;
+    server_tokens tokenize(mtmd_context * ctx, const llama_vocab * vocab, const std::string & prompt) const;
+};
+
 struct server_decision_question {
     std::string id;
     server_decision_question_type type;
+    bool structured = false;
     json instructions;
     std::vector<server_decision_option> options; // in the order of the model outputs
+    std::shared_ptr<const server_decision_video> video = nullptr;
 };
 
 struct server_decision_context {
     common_decision_type type = COMMON_DECISION_TYPE_NONE;
 
     // read the "<arch>.decision.*" metadata, type stays NONE if the model has none
-    void init(const llama_model * model);
+    void init(const llama_model * model, size_t context_limit = 0);
 
     // true if the questions of a request start with the same tokens, and the model can continue from them
     bool can_share_prompt() const {
@@ -74,6 +117,7 @@ struct server_decision_context {
             case COMMON_DECISION_TYPE_LFM2_D1_OMNI:
             case COMMON_DECISION_TYPE_H2O_LIGHTNING:
             case COMMON_DECISION_TYPE_MINICPM_OCR_JEV:
+            case COMMON_DECISION_TYPE_SENSENOVA_DECISION:
             case COMMON_DECISION_TYPE_LFM3_D1:
             case COMMON_DECISION_TYPE_LFM3_D1_OMNI:
             case COMMON_DECISION_TYPE_CLEF_OMNI:
@@ -91,7 +135,14 @@ struct server_decision_context {
 
     // throw std::invalid_argument on bad input
     // support_audio_input: false if the server has no audio encoder, a spoken question is then rejected
-    std::vector<server_decision_question> parse_questions(const json & body, bool support_audio_input) const;
+    std::vector<server_decision_question> parse_questions(const json & body, bool support_audio_input, bool structured = false) const;
+
+    void attach_video(const json & body, mtmd_context * ctx, const mtmd_helper_init_opt & opt,
+                      std::vector<server_decision_question> & questions, const decision_video_files & local = {}) const;
+
+    const decision_video_config & video_config() const { return video_policy; }
+    void set_vision_stride(int stride) { if (stride > 0) { video_policy.vision_stride = stride; } }
+    size_t max_text_tokens() const { return max_text_tokens_; }
 
     // the state as the model reads it, done once per request; returns the state for most models
     json prepare_state(const json & state) const;
@@ -142,6 +193,11 @@ struct server_decision_context {
     json format_answer(const server_decision_question & question, const std::vector<std::vector<float>> & scores, bool has_media = false) const;
 
 private:
+    decision_video_config video_policy;
+    size_t max_text_tokens_ = 0;
+    size_t context_limit_ = 0;
+    bool has_bbox = false;
+    bool has_temporal = false;
     const llama_vocab * vocab = nullptr;
     std::shared_ptr<const common_chat_template> tmpl; // the "systemone" template
 
