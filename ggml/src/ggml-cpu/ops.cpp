@@ -4385,6 +4385,70 @@ void ggml_compute_forward_rms_norm_mul_fused(
     }
 }
 
+// Fused ADD + RMS_NORM + MUL:
+//   dst_add = a + b
+//   dst_mul = rms_norm(dst_add) * w
+// Writes both dst_add (residual stream) and dst_mul in one pass, avoiding an
+// intermediate global barrier and keeping dst_add hot in L1 for the norm/scale pass.
+void ggml_compute_forward_add_rms_norm_mul_fused(
+        const ggml_compute_params * params,
+        ggml_tensor * dst_add,
+        ggml_tensor * dst_rms_norm,
+        ggml_tensor * dst_mul) {
+
+    const ggml_tensor * src_a = dst_add->src[0];
+    const ggml_tensor * src_b = dst_add->src[1];
+    const ggml_tensor * src_w = (dst_mul->src[0] == dst_rms_norm) ? dst_mul->src[1] : dst_mul->src[0];
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t ne0 = dst_add->ne[0];
+    const int64_t ne1 = dst_add->ne[1];
+    const int64_t ne2 = dst_add->ne[2];
+    const int64_t ne3 = dst_add->ne[3];
+
+    const size_t nb_a1 = src_a->nb[1], nb_a2 = src_a->nb[2], nb_a3 = src_a->nb[3];
+    const size_t nb_b1 = src_b->nb[1], nb_b2 = src_b->nb[2], nb_b3 = src_b->nb[3];
+    const size_t nb_d1 = dst_add->nb[1], nb_d2 = dst_add->nb[2], nb_d3 = dst_add->nb[3];
+    const size_t nb_m1 = dst_mul->nb[1], nb_m2 = dst_mul->nb[2], nb_m3 = dst_mul->nb[3];
+    const size_t nb_w1 = src_w->nb[1], nb_w2 = src_w->nb[2], nb_w3 = src_w->nb[3];
+
+    const int64_t nw1 = src_w->ne[1];
+    const int64_t nw2 = src_w->ne[2];
+    const int64_t nw3 = src_w->ne[3];
+
+    float eps = 0.0f;
+    memcpy(&eps, dst_rms_norm->op_params, sizeof(float));
+
+    const int64_t nr = ne1 * ne2 * ne3;
+    for (int64_t ir = ith; ir < nr; ir += nth) {
+        const int64_t i3 = ir / (ne2 * ne1);
+        const int64_t i2 = (ir - i3 * ne2 * ne1) / ne1;
+        const int64_t i1 = ir - i3 * ne2 * ne1 - i2 * ne1;
+
+        const float * a = (const float *) ((const char *) src_a->data + i1 * nb_a1 + i2 * nb_a2 + i3 * nb_a3);
+        const float * b = (const float *) ((const char *) src_b->data + i1 * nb_b1 + i2 * nb_b2 + i3 * nb_b3);
+        float *       d = (float *)       ((char *)       dst_add->data + i1 * nb_d1 + i2 * nb_d2 + i3 * nb_d3);
+        float *       m = (float *)       ((char *)       dst_mul->data + i1 * nb_m1 + i2 * nb_m2 + i3 * nb_m3);
+        const float * w = (const float *) ((const char *) src_w->data + (i1 % nw1) * nb_w1 + (i2 % nw2) * nb_w2 + (i3 % nw3) * nb_w3);
+
+        ggml_float sum = 0.0;
+        for (int64_t i0 = 0; i0 < ne0; ++i0) {
+            const float v = a[i0] + b[i0];
+            d[i0] = v;
+            sum += (ggml_float) (v * v);
+        }
+
+        const float mean  = (float) (sum / ne0);
+        const float scale = 1.0f / sqrtf(mean + eps);
+
+        for (int64_t i0 = 0; i0 < ne0; ++i0) {
+            m[i0] = d[i0] * scale * w[i0];
+        }
+    }
+}
+
 static void ggml_compute_forward_rms_norm_back_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {

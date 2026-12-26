@@ -34,3 +34,21 @@ bool ggml_cpu_extra_work_size(int n_threads, const struct ggml_tensor * op, size
     }
     return false;
 }
+
+bool ggml_cpu_extra_mul_mat_id_swiglu(const struct ggml_compute_params * params,
+                                      struct ggml_tensor * gate_op,
+                                      struct ggml_tensor * up_op,
+                                      struct ggml_tensor * glu_op) {
+    for (auto extra : ggml_backend_cpu_get_extra_buffer_types()) {
+        if (extra && extra->context) {
+            auto buf_extra = (ggml::cpu::extra_buffer_type *) extra->context;
+            auto t_gate    = buf_extra->get_tensor_traits(gate_op);
+            auto t_up      = buf_extra->get_tensor_traits(up_op);
+            if (t_gate && t_gate == t_up &&
+                t_gate->compute_forward_mul_mat_id_swiglu(params, gate_op, up_op, glu_op)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}

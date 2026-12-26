@@ -8,6 +8,7 @@
 #include "ggml-cpu-impl.h"
 #include "simd-mappings.h"
 #include "traits.h"
+#include "vec.h"
 
 #include "arch-fallback.h"
 
@@ -5124,6 +5125,121 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             }
         }
 #undef MMID_MATRIX_ROW
+    }
+
+    bool compute_forward_mul_mat_id_swiglu(const ggml_compute_params * params,
+                                           ggml_tensor * gate_op,
+                                           ggml_tensor * up_op,
+                                           ggml_tensor * glu_op) override {
+        const ggml_tensor * src0_g = gate_op->src[0];
+        const ggml_tensor * src0_u = up_op->src[0];
+        const ggml_tensor * src1   = gate_op->src[1];
+        const ggml_tensor * ids    = gate_op->src[2];
+
+        const int64_t ne00 = src0_g->ne[0];
+        const int64_t ne01 = src0_g->ne[1];
+        const int64_t ne02 = src0_g->ne[2];
+        const int64_t ne10 = src1->ne[0];
+        const int64_t ne11 = src1->ne[1];
+        const int64_t ne12 = src1->ne[2];
+
+        if (ne11 != 1 || ne12 != 1 || ids->ne[1] != 1 || src1->type != GGML_TYPE_F32 ||
+            src0_g->ne[3] != 1 || src0_u->ne[3] != 1 || !ggml_are_same_shape(src0_g, src0_u)) {
+            return false;
+        }
+
+        const int ith = params->ith;
+        const int nth = params->nth;
+
+        const ggml_from_float_t from_float = ggml_get_type_traits_cpu(PARAM_TYPE)->from_float;
+        const int n_ids = (int) ids->ne[0];
+        const int n_as  = (int) ne02;
+
+        const size_t nbw1 = ggml_row_size(PARAM_TYPE, ne10);
+        const size_t nbw3 = nbw1 * (size_t) ne11 * (size_t) ne12;
+
+        struct mmid_row_mapping {
+            int32_t i1;
+            int32_t i2;
+        };
+
+        if (params->wsize < (GGML_PAD(nbw3, sizeof(int64_t)) + (size_t) n_as * (size_t) (ne12 + 1) * sizeof(mmid_row_mapping))) {
+            return false;
+        }
+
+        auto * wdata             = (char *) params->wdata;
+        auto * wdata_src1_end    = wdata + GGML_PAD(nbw3, sizeof(int64_t));
+        auto * matrix_row_counts = (int64_t *) wdata_src1_end;
+        auto * matrix_rows       = (struct mmid_row_mapping *) (matrix_row_counts + n_as);
+
+        // Parallel block-split quantization of src1 ONCE across all threads
+        {
+            const int64_t bs      = ggml_blck_size(PARAM_TYPE);
+            const size_t  ts      = ggml_type_size(PARAM_TYPE);
+            const int64_t n_blks  = ne10 / bs;
+            const int64_t b0      = (ith * n_blks) / nth;
+            const int64_t b1      = ((ith + 1) * n_blks) / nth;
+            if (b1 > b0) {
+                from_float((const float *) src1->data + b0 * bs,
+                           (void *) (wdata + (size_t) b0 * ts),
+                           (b1 - b0) * bs);
+            }
+        }
+
+        if (ith == 0) {
+            memset(matrix_row_counts, 0, (size_t) n_as * sizeof(int64_t));
+            for (int32_t id = 0; id < n_ids; ++id) {
+                const int32_t i02 = *(const int32_t *) ((const char *) ids->data + (size_t) id * ids->nb[0]);
+                GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
+                if (i02 == -1) {
+                    memset((char *) glu_op->data + (size_t) id * glu_op->nb[1], 0, (size_t) ne01 * sizeof(float));
+                    continue;
+                }
+                matrix_rows[(size_t) i02 * (size_t) ne12 + (size_t) matrix_row_counts[i02]] = { id, 0 };
+                matrix_row_counts[i02] += 1;
+            }
+        }
+
+        if (nth > 1 && params->threadpool != nullptr) {
+            ggml_barrier(params->threadpool);
+        }
+
+        // Exact same NB_COLS-aligned slice for gate, up, AND SwiGLU -> zero inter-op barrier!
+        int64_t r0 = (ith * ne01) / nth;
+        int64_t r1 = ((ith + 1) * ne01) / nth;
+        r0 = (r0 % NB_COLS) ? r0 + NB_COLS - (r0 % NB_COLS) : r0;
+        r1 = (r1 % NB_COLS) ? r1 + NB_COLS - (r1 % NB_COLS) : r1;
+        if (r1 > ne01) {
+            r1 = ne01;
+        }
+        if (r0 >= r1) {
+            return true;
+        }
+        const int64_t nr_slice = r1 - r0;
+
+        for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+            const int64_t cne1 = matrix_row_counts[cur_a];
+            if (cne1 == 0) {
+                continue;
+            }
+
+            const char * src0_g_cur = (const char *) src0_g->data + (size_t) cur_a * src0_g->nb[2] + (size_t) r0 * src0_g->nb[1];
+            const char * src0_u_cur = (const char *) src0_u->data + (size_t) cur_a * src0_u->nb[2] + (size_t) r0 * src0_u->nb[1];
+
+            for (int64_t ir1 = 0; ir1 < cne1; ++ir1) {
+                const int id = matrix_rows[(size_t) cur_a * (size_t) ne12 + (size_t) ir1].i1;
+                float * g_out   = (float *) ((char *) gate_op->data + (size_t) id * gate_op->nb[1]) + r0;
+                float * u_out   = (float *) ((char *) up_op->data   + (size_t) id * up_op->nb[1])   + r0;
+                float * glu_out = (float *) ((char *) glu_op->data  + (size_t) id * glu_op->nb[1])  + r0;
+
+                gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                    (int) ne00, g_out, (size_t) ne01, src0_g_cur, wdata, 1, (int) nr_slice);
+                gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                    (int) ne00, u_out, (size_t) ne01, src0_u_cur, wdata, 1, (int) nr_slice);
+                ggml_vec_swiglu_f32((int) nr_slice, glu_out, g_out, u_out);
+            }
+        }
+        return true;
     }
 
     int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
