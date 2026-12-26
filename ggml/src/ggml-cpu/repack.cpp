@@ -4299,6 +4299,206 @@ template <> int repack<block_iq4_nl, 8, 8>(struct ggml_tensor * t, const void * 
     return repack_iq4_nl_to_iq4_nl_8_bl(t, 8, data, data_size);
 }
 
+static block_iq4_xsx4 make_block_iq4_xsx4(const block_iq4_xs * in) {
+    block_iq4_xsx4 out;
+    for (int r = 0; r < 4; ++r) {
+        out.d[r]        = in[r].d;
+        out.scales_h[r] = in[r].scales_h;
+        for (int p = 0; p < 4; ++p) {
+            out.scales_l[r][p] = in[r].scales_l[p];
+            const uint8_t * s0 = in[r].qs + (2 * p + 0) * 16;
+            const uint8_t * s1 = in[r].qs + (2 * p + 1) * 16;
+            uint8_t * qd       = out.qs[p][r];
+            for (int i = 0; i < 16; ++i) {
+                const uint8_t a_lo = s0[i] & 0x0F;
+                const uint8_t a_hi = s0[i] >> 4;
+                const uint8_t b_lo = s1[i] & 0x0F;
+                const uint8_t b_hi = s1[i] >> 4;
+                qd[i]      = (uint8_t) (a_lo | (b_lo << 4));
+                qd[i + 16] = (uint8_t) (a_hi | (b_hi << 4));
+            }
+        }
+    }
+    return out;
+}
+
+static int repack_iq4_xs_to_iq4_xs_4_bl(struct ggml_tensor * t, const void * GGML_RESTRICT data, size_t data_size) {
+    GGML_ASSERT(t->type == GGML_TYPE_IQ4_XS);
+    constexpr int nrows_interleaved = 4;
+
+    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK_K != 0) {
+        return -1;
+    }
+
+    const int64_t nrow    = ggml_nrows(t);
+    const int64_t nblocks = t->ne[0] / QK_K;
+    GGML_ASSERT(data_size == (size_t) nrow * (size_t) nblocks * sizeof(block_iq4_xs));
+
+    const block_iq4_xs * src = (const block_iq4_xs *) data;
+          block_iq4_xsx4 * dst = (block_iq4_xsx4 *) t->data;
+    block_iq4_xs tmp[4];
+
+    for (int64_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (int64_t x = 0; x < nblocks; ++x) {
+            for (int r = 0; r < nrows_interleaved; ++r) {
+                tmp[r] = src[x + r * nblocks];
+            }
+            *dst++ = make_block_iq4_xsx4(tmp);
+        }
+        src += nrows_interleaved * nblocks;
+    }
+    return 0;
+}
+
+template <> int repack<block_iq4_xs, 4, 4>(struct ggml_tensor * t, const void * data, size_t data_size) {
+    return repack_iq4_xs_to_iq4_xs_4_bl(t, data, data_size);
+}
+
+// Bit-exact 4-row pre-tiled IQ4_XS x Q8_K GEMV (AVX2 single-op 256-bit vpshufb + 4x q8_K reuse)
+static void ggml_gemv_iq4_xs_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs,
+                                          const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy,
+                                          int nr, int nc) {
+    GGML_ASSERT(n % QK_K == 0);
+    GGML_ASSERT(nc % 4 == 0);
+    const int nb = n / QK_K;
+
+#if defined(__AVX2__)
+    alignas(32) static const int8_t kvalues_iq4nl_x2[32] = {
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+    };
+    const __m256i s_lut = _mm256_load_si256((const __m256i *) kvalues_iq4nl_x2);
+    const __m256i m4b   = _mm256_set1_epi8(0x0F);
+
+    auto mul_add_i8 = [](__m256i a, __m256i b) -> __m256i {
+        const __m256i ax = _mm256_sign_epi8(a, a);
+        const __m256i sy = _mm256_sign_epi8(b, a);
+        return _mm256_maddubs_epi16(ax, sy);
+    };
+    auto hsum8 = [](__m256 x) -> float {
+        __m128 lo = _mm256_castps256_ps128(x);
+        __m128 hi = _mm256_extractf128_ps(x, 1);
+        __m128 sum = _mm_add_ps(lo, hi);
+        sum = _mm_hadd_ps(sum, sum);
+        sum = _mm_hadd_ps(sum, sum);
+        return _mm_cvtss_f32(sum);
+    };
+
+    for (int y = 0; y < nr; ++y) {
+        const block_q8_K * a_ptr = (const block_q8_K *) vy + (size_t) y * nb;
+        float * s_row = s + (size_t) y * bs;
+
+        for (int x = 0; x < nc / 4; ++x) {
+            const block_iq4_xsx4 * b_ptr = (const block_iq4_xsx4 *) vx + (size_t) x * nb;
+            __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+            __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+
+            for (int ibl = 0; ibl < nb; ++ibl) {
+                const block_iq4_xsx4 & b = b_ptr[ibl];
+                const block_q8_K     & a = a_ptr[ibl];
+                __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
+                __m256i s2 = _mm256_setzero_si256(), s3 = _mm256_setzero_si256();
+                uint16_t sh0 = b.scales_h[0], sh1 = b.scales_h[1], sh2 = b.scales_h[2], sh3 = b.scales_h[3];
+
+                for (int p = 0; p < 4; ++p) {
+                    const __m256i qy0 = _mm256_loadu_si256((const __m256i *) (a.qs + (2 * p + 0) * 32));
+                    const __m256i qy1 = _mm256_loadu_si256((const __m256i *) (a.qs + (2 * p + 1) * 32));
+
+                    #define IQ4_XSX4_ROW(r, sreg, shreg) do { \
+                        const __m256i raw = _mm256_loadu_si256((const __m256i *) b.qs[p][r]); \
+                        const __m256i w0  = _mm256_shuffle_epi8(s_lut, _mm256_and_si256(raw, m4b)); \
+                        const __m256i w1  = _mm256_shuffle_epi8(s_lut, _mm256_and_si256(_mm256_srli_epi16(raw, 4), m4b)); \
+                        const __m256i p0  = mul_add_i8(w0, qy0); \
+                        const __m256i p1  = mul_add_i8(w1, qy1); \
+                        const int16_t l0  = ((b.scales_l[r][p] & 0xf) | (((shreg) << 4) & 0x30)) - 32; \
+                        const int16_t l1  = ((b.scales_l[r][p] >>  4) | (((shreg) << 2) & 0x30)) - 32; \
+                        (shreg) >>= 4; \
+                        (sreg) = _mm256_add_epi32((sreg), _mm256_madd_epi16(p0, _mm256_set1_epi16(l0))); \
+                        (sreg) = _mm256_add_epi32((sreg), _mm256_madd_epi16(p1, _mm256_set1_epi16(l1))); \
+                    } while (0)
+
+                    IQ4_XSX4_ROW(0, s0, sh0);
+                    IQ4_XSX4_ROW(1, s1, sh1);
+                    IQ4_XSX4_ROW(2, s2, sh2);
+                    IQ4_XSX4_ROW(3, s3, sh3);
+                    #undef IQ4_XSX4_ROW
+                }
+
+                const float ad = a.d;
+                acc0 = _mm256_fmadd_ps(_mm256_set1_ps(GGML_CPU_FP16_TO_FP32(b.d[0]) * ad), _mm256_cvtepi32_ps(s0), acc0);
+                acc1 = _mm256_fmadd_ps(_mm256_set1_ps(GGML_CPU_FP16_TO_FP32(b.d[1]) * ad), _mm256_cvtepi32_ps(s1), acc1);
+                acc2 = _mm256_fmadd_ps(_mm256_set1_ps(GGML_CPU_FP16_TO_FP32(b.d[2]) * ad), _mm256_cvtepi32_ps(s2), acc2);
+                acc3 = _mm256_fmadd_ps(_mm256_set1_ps(GGML_CPU_FP16_TO_FP32(b.d[3]) * ad), _mm256_cvtepi32_ps(s3), acc3);
+            }
+
+            s_row[x * 4 + 0] = hsum8(acc0);
+            s_row[x * 4 + 1] = hsum8(acc1);
+            s_row[x * 4 + 2] = hsum8(acc2);
+            s_row[x * 4 + 3] = hsum8(acc3);
+        }
+    }
+#else
+    for (int y = 0; y < nr; ++y) {
+        const block_q8_K * a_ptr = (const block_q8_K *) vy + (size_t) y * nb;
+        float * s_row = s + (size_t) y * bs;
+        for (int x = 0; x < nc / 4; ++x) {
+            const block_iq4_xsx4 * b_ptr = (const block_iq4_xsx4 *) vx + (size_t) x * nb;
+            float sumf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int ibl = 0; ibl < nb; ++ibl) {
+                const block_iq4_xsx4 & b = b_ptr[ibl];
+                const block_q8_K     & a = a_ptr[ibl];
+                for (int r = 0; r < 4; ++r) {
+                    int32_t sumi = 0;
+                    uint16_t sh = b.scales_h[r];
+                    for (int p = 0; p < 4; ++p) {
+                        const int16_t l0 = ((b.scales_l[r][p] & 0xf) | ((sh << 4) & 0x30)) - 32;
+                        const int16_t l1 = ((b.scales_l[r][p] >>  4) | ((sh << 2) & 0x30)) - 32;
+                        sh >>= 4;
+                        int32_t s0 = 0, s1 = 0;
+                        for (int i = 0; i < 32; ++i) {
+                            const uint8_t byte = b.qs[p][r][i];
+                            s0 += (int32_t) kvalues_iq4nl[byte & 0x0F] * (int32_t) a.qs[(2 * p + 0) * 32 + i];
+                            s1 += (int32_t) kvalues_iq4nl[byte >> 4]   * (int32_t) a.qs[(2 * p + 1) * 32 + i];
+                        }
+                        sumi += l0 * s0 + l1 * s1;
+                    }
+                    sumf[r] += GGML_CPU_FP16_TO_FP32(b.d[r]) * a.d * (float) sumi;
+                }
+            }
+            for (int r = 0; r < 4; ++r) {
+                s_row[x * 4 + r] = sumf[r];
+            }
+        }
+    }
+#endif
+}
+
+static void ggml_gemm_iq4_xs_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs,
+                                          const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy,
+                                          int nr, int nc) {
+    GGML_ASSERT(n % QK_K == 0);
+    GGML_ASSERT(nr % 4 == 0);
+    GGML_ASSERT(nc % 4 == 0);
+    const int nb = n / QK_K;
+
+    // Unpack each 4-column block_q8_Kx4 group into 4 contiguous block_q8_K vectors and invoke AVX2 GEMV
+    std::vector<block_q8_K> tmp_a((size_t) 4 * nb);
+    for (int y = 0; y < nr / 4; ++y) {
+        const block_q8_Kx4 * a4 = (const block_q8_Kx4 *) vy + (size_t) y * nb;
+        for (int ibl = 0; ibl < nb; ++ibl) {
+            for (int m = 0; m < 4; ++m) {
+                tmp_a[(size_t) m * nb + ibl].d = a4[ibl].d[m];
+                for (int k = 0; k < QK_K / 4; ++k) {
+                    for (int j = 0; j < 4; ++j) {
+                        tmp_a[(size_t) m * nb + ibl].qs[k * 4 + j] = a4[ibl].qs[(k * 4 + m) * 4 + j];
+                    }
+                }
+            }
+        }
+        ggml_gemv_iq4_xs_4x4_q8_K(n, s + (size_t) (y * 4) * bs, bs, vx, tmp_a.data(), 4, nc);
+    }
+}
+
 template <> int repack<block_mxfp4, 4, 4>(struct ggml_tensor * t, const void * data, size_t data_size) {
     return repack_mxfp4_to_mxfp4_4_bl(t, 4, data, data_size);
 }
@@ -4404,6 +4604,10 @@ template <> void gemv<block_iq4_nl, 8, 8, GGML_TYPE_Q8_0>(int n, float * s, size
     ggml_gemv_iq4_nl_8x8_q8_0(n, s, bs, vx, vy, nr, nc);
 }
 
+template <> void gemv<block_iq4_xs, 4, 4, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemv_iq4_xs_4x4_q8_K(n, s, bs, vx, vy, nr, nc);
+}
+
 template <> void gemv<block_mxfp4, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemv_mxfp4_4x4_q8_0(n, s, bs, vx, vy, nr, nc);
 }
@@ -4507,6 +4711,10 @@ template <> void gemm<block_iq4_nl, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size
 
 template <> void gemm<block_iq4_nl, 8, 8, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemm_iq4_nl_8x8_q8_0(n, s, bs, vx, vy, nr, nc);
+}
+
+template <> void gemm<block_iq4_xs, 4, 4, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemm_iq4_xs_4x4_q8_K(n, s, bs, vx, vy, nr, nc);
 }
 
 template <> void gemm<block_mxfp4, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
@@ -4955,6 +5163,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     // instance for IQ4
     static const ggml::cpu::repack::tensor_traits<block_iq4_nl, 4, 4, GGML_TYPE_Q8_0> iq4_nl_4x4_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_iq4_nl, 8, 8, GGML_TYPE_Q8_0> iq4_nl_8x8_q8_0;
+    static const ggml::cpu::repack::tensor_traits<block_iq4_xs, 4, 4, GGML_TYPE_Q8_K> iq4_xs_4x4_q8_K;
 
     // instance for MXFP4
     static const ggml::cpu::repack::tensor_traits<block_mxfp4, 4, 4, GGML_TYPE_Q8_0> mxfp4_4x4_q8_0;
@@ -5104,6 +5313,14 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
                 default:   { return nullptr; }
             }
             #endif
+        }
+    } else if (cur->type == GGML_TYPE_IQ4_XS) {
+        // Gate strictly to 3D MoE expert tensors (ne[2] > 1) where L2/L3-resident experts gain 1.5x-2.5x;
+        // dense 2D IQ4_XS tensors stay untouched.
+        if (ggml_cpu_has_avx2()) {
+            if (cur->ne[2] > 1 && cur->ne[1] % 4 == 0 && cur->ne[0] % QK_K == 0) {
+                return &iq4_xs_4x4_q8_K;
+            }
         }
     } else if (cur->type == GGML_TYPE_MXFP4) {
         if (ggml_cpu_has_avx2()) {

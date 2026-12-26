@@ -126,6 +126,18 @@ struct block_iq4_nlx16 {
 };
 
 static_assert(sizeof(block_iq4_nlx16) == 16 * sizeof(ggml_half) + QK4_NL * 8, "wrong iq4_nlx16 block size/padding");
+
+// 4-row pre-tiled IQ4_XS block: exact same byte size as 4 x block_iq4_xs (544 B, zero extra RAM!).
+// For each of 4 pairs of 32-weight sub-blocks (256 weights total), qs[p][r][0..31] stores
+// lo nibbles = sub-block 2p (weights 0..31) and hi nibbles = sub-block 2p+1 (weights 0..31),
+// enabling 1-instruction 256-bit _mm256_shuffle_epi8 unpack with 4x q8_K register reuse.
+struct block_iq4_xsx4 {
+    ggml_half d[4];             //   8 B: 4 row super-scales
+    uint16_t  scales_h[4];      //   8 B: 4 rows high 2-bit sub-scales
+    uint8_t   scales_l[4][4];   //  16 B: 4 rows low 4-bit sub-scales
+    uint8_t   qs[4][4][32];     // 512 B: 4 sub-block pairs x 4 rows x 32 packed bytes
+};
+static_assert(sizeof(block_iq4_xsx4) == 4 * sizeof(block_iq4_xs), "wrong iq4_xsx4 block size/padding");
 struct block_mxfp4x4 {
     uint8_t e[4];
     uint8_t qs[QK_MXFP4 * 2];
