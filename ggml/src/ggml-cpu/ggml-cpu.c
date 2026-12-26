@@ -1458,7 +1458,9 @@ void ggml_compute_forward_mul_mat(
         const ggml_vec_dot_t    vdot = type_traits_cpu[src0->type].vec_dot;
         const ggml_from_float_t qfn  = type_traits_cpu[vt].from_float;
         const size_t            rsz  = ggml_row_size(vt, src1->ne[0]);
-        if (vdot != NULL && src1->type != vt && qfn != NULL && rsz <= GGML_CPU_Q8_CACHE_MAX_BYTES) {
+        const int64_t           vbs  = ggml_blck_size(vt);
+        if (vdot != NULL && src1->type != vt && qfn != NULL &&
+            (src1->ne[0] % vbs) == 0 && rsz <= GGML_CPU_Q8_CACHE_MAX_BYTES) {
             const void * x_q = ggml_cpu_q8_cache_get_or_quantize(params, src1, vt, qfn);
             const int     ith = params->ith;
             const int     nth = params->nth;

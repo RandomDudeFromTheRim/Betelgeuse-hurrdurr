@@ -2133,7 +2133,18 @@ void llama_context::sched_reserve() {
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
-    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+
+    // Optional graph_reserve VRAM diet: cap reserved prefill ubatch and/or output logits rows
+    // so worst-case compute buffers don't lock ~500-1600 MiB of VRAM away from --moe-cache-mib.
+    // (ggml_backend_sched dynamically reallocates if a later batch ever exceeds the reserve.)
+    const int reserve_ubatch_cap  = bel_env_int("BEL_GRAPH_RESERVE_UBATCH", 0);
+    const int reserve_outputs_cap = bel_env_int("BEL_GRAPH_RESERVE_MAX_OUTPUTS", 0);
+    if (reserve_ubatch_cap > 0 && !cparams.training && (uint32_t) reserve_ubatch_cap < n_tokens) {
+        n_tokens = std::max<uint32_t>(n_seqs, (uint32_t) reserve_ubatch_cap);
+        LLAMA_LOG_INFO("%s: BEL_GRAPH_RESERVE_UBATCH capping graph_reserve n_tokens -> %u (n_ubatch = %u)\n",
+                __func__, n_tokens, cparams.n_ubatch);
+    }
 
     const size_t max_nodes = this->graph_max_nodes();
 
@@ -2177,7 +2188,13 @@ void llama_context::sched_reserve() {
     int n_inputs_tg        = -1;
     int n_input_tensors_tg = -1;
 
-    const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
+    uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
+    if (reserve_outputs_cap > 0 && !cparams.embeddings && !cparams.training && (uint32_t) reserve_outputs_cap < n_outputs_pp) {
+        n_outputs_pp = std::max<uint32_t>(n_seqs, (uint32_t) reserve_outputs_cap);
+        LLAMA_LOG_INFO("%s: BEL_GRAPH_RESERVE_MAX_OUTPUTS capping graph_reserve n_outputs_pp -> %u (reclaims ~%.1f MiB logits scratch)\n",
+                __func__, n_outputs_pp,
+                (double) (std::min(n_tokens, cparams.n_outputs_max) - n_outputs_pp) * (double) model.vocab.n_tokens() * sizeof(float) / (1024.0 * 1024.0));
+    }
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {

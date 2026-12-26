@@ -5433,8 +5433,67 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     } else if (cur->type == GGML_TYPE_IQ4_XS) {
         // Gate strictly to 3D MoE expert tensors (ne[2] > 1) where L2/L3-resident experts gain 1.5x-2.5x;
         // dense 2D IQ4_XS tensors stay untouched.
+        // Because CPU_REPACK allocates anonymous heap RAM (bypassing zero-copy mmap), enforce an RSS budget
+        // (BEL_IQ4XS_REPACK_MAX_MIB; default auto-safe <=4096 MiB on <=20 GiB hosts, 0=off, -1=unlimited)
+        // so large offloaded MoEs (e.g. Qwen4-35B 30 CPU layers = 11.97 GiB) never push 15 GiB RAM into swap.
         if (ggml_cpu_has_avx2()) {
             if (cur->ne[2] > 1 && cur->ne[1] % 4 == 0 && cur->ne[0] % QK_K == 0) {
+                if (cur->extra != nullptr) {
+                    return &iq4_xs_4x4_q8_K;
+                }
+                static const int64_t max_bytes = []() -> int64_t {
+                    const char * env = std::getenv("BEL_IQ4XS_REPACK_MAX_MIB");
+                    if (env && *env) {
+                        const long long mib = std::atoll(env);
+                        if (mib < 0) return -1; // unlimited
+                        return (int64_t) mib * 1024ll * 1024ll;
+                    }
+                    // Auto-safe Linux MemTotal budget: reserve 7 GiB for OS/desktop/CUDA/KV, use up to 50% of remainder
+                    int64_t mem_total_mib = 16384;
+#if defined(__linux__)
+                    if (FILE * f = std::fopen("/proc/meminfo", "r")) {
+                        char line[256];
+                        while (std::fgets(line, sizeof(line), f)) {
+                            unsigned long long kb = 0;
+                            if (std::sscanf(line, "MemTotal: %llu kB", &kb) == 1) {
+                                mem_total_mib = (int64_t) (kb / 1024ull);
+                                break;
+                            }
+                        }
+                        std::fclose(f);
+                    }
+#endif
+                    int64_t safe_mib = (mem_total_mib > 7168) ? ((mem_total_mib - 7168) / 2) : 0;
+                    if (mem_total_mib <= 20480 && safe_mib > 4096) {
+                        safe_mib = 4096;
+                    }
+                    return safe_mib * 1024ll * 1024ll;
+                }();
+
+                if (max_bytes == 0) {
+                    return nullptr;
+                }
+                if (max_bytes > 0) {
+                    static size_t g_iq4xs_budget_used = 0;
+                    static int    g_iq4xs_last_layer  = -1;
+                    int cur_layer = -1;
+                    if (cur->name[0] == 'b' && cur->name[1] == 'l' && cur->name[2] == 'k' && cur->name[3] == '.') {
+                        cur_layer = std::atoi(cur->name + 4);
+                        if (cur_layer < g_iq4xs_last_layer) {
+                            g_iq4xs_budget_used = 0; // new load pass (e.g. fit -> real load)
+                        }
+                        g_iq4xs_last_layer = cur_layer;
+                    }
+                    const size_t tbytes = ggml_nbytes(cur);
+                    if (cur_layer >= 0) {
+                        if (g_iq4xs_budget_used + tbytes > (size_t) max_bytes) {
+                            return nullptr; // fall back to zero-copy evictable mmap
+                        }
+                        g_iq4xs_budget_used += tbytes;
+                    } else if (tbytes > (size_t) max_bytes) {
+                        return nullptr;
+                    }
+                }
                 return &iq4_xs_4x4_q8_K;
             }
         }

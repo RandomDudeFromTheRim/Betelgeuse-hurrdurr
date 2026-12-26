@@ -387,7 +387,13 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
         return;
     }
 
+    // Deduplicate identical read-only Hadamard matrices per (buft, n_rot):
+    // CUDA/CPU FWHT never reads src0 data at all, and fallback backends only need
+    // one shared n_rot x n_rot matrix per device instead of 2*n_layers identical copies.
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
+    std::map<std::pair<ggml_backend_buffer_type_t, uint32_t>, ggml_tensor *> shared_rot;
+    std::vector<ggml_tensor *> unique_rots;
+
     for (auto & layer : layers) {
         for (bool is_k : { true, false }) {
             const uint32_t n_rot = is_k ? n_rot_k : n_rot_v;
@@ -397,17 +403,25 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
             }
 
             const auto buft = ggml_backend_buffer_get_type(cache->buffer);
-            auto & ctx = ctx_map[buft];
-            if (!ctx) {
-                ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
-                ctx.reset(ggml_init(params));
+            const auto key  = std::make_pair(buft, n_rot);
+            auto it = shared_rot.find(key);
+            ggml_tensor * rot = nullptr;
+            if (it != shared_rot.end()) {
+                rot = it->second;
+            } else {
+                auto & ctx = ctx_map[buft];
                 if (!ctx) {
-                    throw std::runtime_error("failed to create ggml context for rotation matrices");
+                    ggml_init_params params = { 8 * ggml_tensor_overhead(), nullptr, true };
+                    ctx.reset(ggml_init(params));
+                    if (!ctx) {
+                        throw std::runtime_error("failed to create ggml context for rotation matrices");
+                    }
                 }
+                rot = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_rot, n_rot);
+                ggml_format_name(rot, "cache_%s_rot_n%u", name_tag, n_rot);
+                shared_rot[key] = rot;
+                unique_rots.push_back(rot);
             }
-
-            auto * rot = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_rot, n_rot);
-            ggml_format_name(rot, "cache_%s%s_rot_l%d", name_tag, is_k ? "k" : "v", layer.il);
             (is_k ? layer.k_rot : layer.v_rot) = rot;
         }
     }
@@ -415,16 +429,14 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
     for (auto & [buft, ctx] : ctx_map) {
         auto * buf = attn_rot_bufs.emplace(std::move(ctx), buft, "rotation matrices");
         ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        LLAMA_LOG_INFO("%s: %10s rotation buffer size = %8.2f MiB\n", __func__,
-                ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+        LLAMA_LOG_INFO("%s: %10s rotation buffer size = %8.2f MiB (shared across %zu layers)\n", __func__,
+                ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0, layers.size());
     }
 
     if (!attn_rot_bufs.no_alloc) {
-        for (const auto & layer : layers) {
-            for (auto * t : { layer.k_rot, layer.v_rot }) {
-                if (t) {
-                    ggml_backend_tensor_set(t, attn_rot_hadamard.at(t->ne[0]).data(), 0, ggml_nbytes(t));
-                }
+        for (auto * t : unique_rots) {
+            if (t) {
+                ggml_backend_tensor_set(t, attn_rot_hadamard.at(t->ne[0]).data(), 0, ggml_nbytes(t));
             }
         }
     }
