@@ -74,6 +74,7 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#include "ggml-cuda/lmhead-sieve.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -2337,6 +2338,10 @@ bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0
         return false;
     }
 
+    if (ggml_cuda_lmhead_sieve_mul_mat(ctx, src0, src1, dst)) {
+        return false;
+    }
+
     // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales
     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
         src0->type == GGML_TYPE_NVFP4 && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;
@@ -3517,6 +3522,9 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
         }
         if ((node->op == GGML_OP_MOE_SLOT_RESOLVE_KICK || node->op == GGML_OP_MOE_SLOT_RESOLVE_WAIT ||
              node->op == GGML_OP_MOE_SLOT_PREKICK) && node->src[0]->ne[1] != 1) {
+            use_cuda_graph = false;
+        }
+        if (ggml_cuda_lmhead_sieve_needs_graph_bypass(node)) {
             use_cuda_graph = false;
         }
 
