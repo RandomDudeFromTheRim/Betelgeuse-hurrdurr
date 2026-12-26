@@ -58,6 +58,26 @@ struct llama_nemo_bf16win::impl {
     }
 
     static const uint16_t * tensor_host_view(ggml_tensor * w, std::vector<uint16_t> & scratch) {
+        if (w->type == GGML_TYPE_F32) {
+            const size_t n = (size_t) (w->ne[0] * w->ne[1]);
+            const uint32_t * src32 = nullptr;
+            std::vector<uint32_t> tmp32;
+            if (ggml_backend_buffer_is_host(w->buffer)) {
+                src32 = (const uint32_t *) w->data;
+            } else {
+                tmp32.resize(n);
+                ggml_backend_tensor_get(w, tmp32.data(), 0, n * sizeof(uint32_t));
+                src32 = tmp32.data();
+            }
+            scratch.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                if ((src32[i] & 0xffffu) != 0u) {
+                    throw std::runtime_error("nemo_bf16win: F32 tensor is not exact BF16: " + std::string(w->name));
+                }
+                scratch[i] = (uint16_t) (src32[i] >> 16);
+            }
+            return scratch.data();
+        }
         if (ggml_backend_buffer_is_host(w->buffer)) {
             return (const uint16_t *) w->data;
         }
@@ -85,6 +105,23 @@ struct llama_nemo_bf16win::impl {
 #endif
     }
 
+    void plan_router_bf16(ggml_tensor * w, device_store & ds) {
+        const int64_t cols = w->ne[0];
+        const int64_t rows = w->ne[1];
+        const uint64_t packed_bytes = (uint64_t) rows * (uint64_t) cols * sizeof(uint16_t);
+        llama_nemo_bf16win_entry e;
+        e.padded = cols;
+        e.raw = ggml_new_tensor_2d(ds.ctx.get(), GGML_TYPE_BF16, cols, rows);
+        ggml_set_name(e.raw, (std::string(w->name) + ".bf16").c_str());
+        planned.push_back({ w, {}, e });
+        entries[w] = e;
+        packed += packed_bytes;
+        saved += (size_t) ((uint64_t) rows * (uint64_t) cols * 4 - packed_bytes);
+        LLAMA_LOG_INFO("%s: %s cols=%lld rows=%lld native BF16 packed=%.1f MiB (raw %.1f MiB)\n",
+                       __func__, w->name, (long long) cols, (long long) rows,
+                       packed_bytes / 1048576.0, rows * cols * 4 / 1048576.0);
+    }
+
     void plan_one(ggml_tensor * w, device_store & ds) {
         const int64_t cols = w->ne[0];
         const int64_t rows = w->ne[1];
@@ -92,21 +129,33 @@ struct llama_nemo_bf16win::impl {
         std::vector<uint16_t> scratch;
         const uint16_t * src = tensor_host_view(w, scratch);
 
+        const char * c42_env = std::getenv("BEL_NEMO_BF16_C42");
+        const char * r7_env  = std::getenv("BEL_NEMO_BF16_ROW7");
+        const char * ro_env  = std::getenv("BEL_NEMO_BF16_ROWOFF");
+        const char * c768_env = std::getenv("BEL_NEMO_BF16_768");
+        const bool want_c42  = !c42_env || std::atoi(c42_env) != 0;
+        const bool col_ok    = (cols % 512 == 0) || (c768_env && std::atoi(c768_env) != 0 && cols == 768);
+        const bool want_r7   = (!r7_env || std::atoi(r7_env) != 0) && want_c42 && enabled("BEL_NEMO_BF16_EXACT") && col_ok;
+        const bool want_ro   = (ro_env && std::atoi(ro_env) != 0) && want_c42 && enabled("BEL_NEMO_BF16_EXACT") && col_ok;
         nemo_bf16win_info info;
-        if (!nemo_bf16win_probe(src, rows, cols, info)) {
+        if (!nemo_bf16win_probe(src, rows, cols, info, want_r7)) {
             throw std::runtime_error("nemo_bf16win: probe failed for " + std::string(w->name));
         }
 
         const int64_t total = info.rows * info.padded;
         const uint64_t raw_bytes     = (uint64_t) total;
         const uint64_t codes_bytes   = (uint64_t) (total / 8 * 3);
-        const uint64_t offsets_elems = (uint64_t) (total / 256);
+        const bool use_ro            = want_ro && info.padded == cols;
+        const uint64_t offsets_elems = use_ro ? (uint64_t) rows : (uint64_t) (total / 256);
         const uint64_t esc_bytes     = info.escapes;
 
         llama_nemo_bf16win_entry e;
         e.base    = info.base;
         e.padded  = info.padded;
         e.paired  = enabled("BEL_NEMO_BF16_EXACT");
+        e.c42     = want_c42 && e.paired && info.padded == cols && col_ok;
+        e.row_off = e.c42 && use_ro;
+        e.row_base_off = (e.c42 && info.row_base) ? (int32_t) info.esc_data_bytes : -1;
         e.raw     = ggml_new_tensor_1d(ds.ctx.get(), GGML_TYPE_I8, (int64_t) raw_bytes);
         e.codes   = ggml_new_tensor_1d(ds.ctx.get(), GGML_TYPE_I8, (int64_t) codes_bytes);
         e.offsets = ggml_new_tensor_1d(ds.ctx.get(), GGML_TYPE_I32, (int64_t) offsets_elems);
@@ -120,10 +169,11 @@ struct llama_nemo_bf16win::impl {
         planned.push_back({ w, info, e });
         entries[w] = e;
         packed += packed_bytes;
-        saved  += (size_t) (rows * cols * 2) - (size_t) packed_bytes;
+        const uint64_t orig_bytes = w->type == GGML_TYPE_F32 ? (uint64_t) rows * cols * 4 : (uint64_t) rows * cols * 2;
+        saved  += (size_t) orig_bytes - (size_t) packed_bytes;
         LLAMA_LOG_INFO("%s: %s cols=%lld rows=%lld base=%u packed=%.1f MiB (raw %.1f MiB)\n",
                        __func__, w->name, (long long) cols, (long long) rows, info.base,
-                       packed_bytes / 1048576.0, rows * cols * 2 / 1048576.0);
+                       packed_bytes / 1048576.0, orig_bytes / 1048576.0);
     }
 
     // encode, verify, upload, and release one matrix at a time to bound transient RAM
@@ -132,8 +182,13 @@ struct llama_nemo_bf16win::impl {
             std::vector<uint16_t> scratch;
             const uint16_t * src = tensor_host_view(pm.w, scratch);
 
+            if (pm.e.raw && pm.e.raw->type == GGML_TYPE_BF16) {
+                ggml_backend_tensor_set(pm.e.raw, src, 0, (size_t) pm.w->ne[0] * (size_t) pm.w->ne[1] * sizeof(uint16_t));
+                release_mmap_pages(pm.w);
+                continue;
+            }
             nemo_bf16win_packed p;
-            if (!nemo_bf16win_encode(src, pm.info.rows, pm.info.cols, p, pm.e.paired) || !nemo_bf16win_verify(p, src)) {
+            if (!nemo_bf16win_encode(src, pm.info.rows, pm.info.cols, p, pm.e.paired, pm.e.c42, pm.e.row_base_off >= 0) || !nemo_bf16win_verify(p, src)) {
                 throw std::runtime_error("nemo_bf16win: exact reconstruction failed for " + std::string(pm.w->name));
             }
             if (p.base != pm.info.base || p.escapes.size() != pm.info.escapes) {
@@ -142,7 +197,16 @@ struct llama_nemo_bf16win::impl {
 
             ggml_backend_tensor_set(pm.e.raw, p.raw.data(), 0, p.raw.size());
             ggml_backend_tensor_set(pm.e.codes, p.codes.data(), 0, p.codes.size());
-            ggml_backend_tensor_set(pm.e.offsets, p.offsets.data(), 0, p.offsets.size() * sizeof(uint32_t));
+            if (pm.e.row_off) {
+                const int64_t bpr = p.padded / 256;
+                std::vector<uint32_t> ro((size_t) p.rows);
+                for (int64_t r = 0; r < p.rows; ++r) {
+                    ro[(size_t) r] = p.offsets[(size_t) (r * bpr)];
+                }
+                ggml_backend_tensor_set(pm.e.offsets, ro.data(), 0, ro.size() * sizeof(uint32_t));
+            } else {
+                ggml_backend_tensor_set(pm.e.offsets, p.offsets.data(), 0, p.offsets.size() * sizeof(uint32_t));
+            }
             if (!p.escapes.empty()) {
                 ggml_backend_tensor_set(pm.e.escapes, p.escapes.data(), 0, p.escapes.size());
             }
@@ -193,6 +257,15 @@ llama_nemo_bf16win::llama_nemo_bf16win(const llama_model & model,
             }
         }
     }
+    if (enabled("BEL_NEMO_ROUTER_BF16") && enabled("BEL_NEMO_BF16_EXACT")) {
+        for (size_t il = 0; il < model.layers.size(); ++il) {
+            ggml_tensor * w = model.layers[il].ffn_gate_inp;
+            if (w && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && w->buffer && w->data &&
+                w->ne[0] % 512 == 0 && w->ne[1] > 0) {
+                targets.push_back({ w, model.dev_layer((int) il) });
+            }
+        }
+    }
     if (targets.empty()) {
         return;
     }
@@ -226,7 +299,11 @@ llama_nemo_bf16win::llama_nemo_bf16win(const llama_model & model,
         if (enabled("BEL_NEMO_BF16_EXACT") && std::strcmp(ggml_backend_dev_name(t.dev), "CUDA0") != 0) {
             throw std::runtime_error("N09 requires CUDA0");
         }
-        pimpl->plan_one(t.w, pimpl->by_device[t.dev]);
+        if (t.w->type == GGML_TYPE_F32 && std::getenv("BEL_NEMO_ROUTER_BF16") && std::atoi(std::getenv("BEL_NEMO_ROUTER_BF16")) == 2) {
+            pimpl->plan_router_bf16(t.w, pimpl->by_device[t.dev]);
+        } else {
+            pimpl->plan_one(t.w, pimpl->by_device[t.dev]);
+        }
     }
     for (auto & [dev, ds] : pimpl->by_device) {
         (void) dev;

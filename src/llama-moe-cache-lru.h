@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
@@ -459,8 +460,38 @@ struct moe_cache_lru {
 
     // Optional short-lived replicas. The pager still owns the backing copy.
     std::vector<int32_t> recyclable;
+    int32_t victim_hand = 0;
+    const void * victim_ctx = nullptr;
+    double (*victim_score)(const void *, const moe_cache_lru &, int32_t) = nullptr;
 
-    int32_t victim(int32_t il) const {
+    int32_t victim(int32_t il) {
+        if (victim_score != nullptr && n_slots > fixed) {
+            int32_t res = -1;
+            double res_score = -1.0;
+            const int32_t span = n_slots - fixed;
+            static const int32_t gpu_sample = []() {
+                const char * e = std::getenv("BEL_NEMO_GPU_SAMPLE");
+                return (e && *e) ? std::max(0, std::atoi(e)) : 128;
+            }();
+            const int32_t probes = gpu_sample == 0 ? span : std::min<int32_t>(span, gpu_sample);
+            for (int32_t i = 0; i < probes || res < 0; ++i) {
+                const int32_t s = fixed + (victim_hand % span);
+                victim_hand = (victim_hand + 1) % span;
+                const int32_t key = key_of[s];
+                if (key < 0) {
+                    return s;
+                }
+                if (is_selected(il, key)) {
+                    continue;
+                }
+                const double score = victim_score(victim_ctx, *this, key);
+                if (score > res_score) {
+                    res = s;
+                    res_score = score;
+                }
+            }
+            return res;
+        }
         int32_t res = -1;
         double res_score = -1.0;
         for (int c = 0; c < n_class; ++c) {

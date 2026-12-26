@@ -212,10 +212,18 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         }();
         ggml_tensor * shortcut_logits = nullptr;
         if (early_route && shortcut) {
-            shortcut_logits = build_lora_mm(l.ffn_gate_inp, shortcut);
+            shortcut_logits = mm_bf16win(l.ffn_gate_inp, shortcut);
             cb(shortcut_logits, "ffn_moe_logits", il);
             ggml_build_forward_expand(gf, shortcut_logits);
             if (moe_cache && n_tokens == 1) {
+                if (moe_cache->nemo_cpu_oracle_enabled()) {
+                    ggml_build_forward_expand(gf, cur);
+                    moe_cache->nemo_cpu_oracle_set_cur(il, cur);
+                }
+                if (moe_cache->nemo_laplace_enabled()) {
+                    ggml_build_forward_expand(gf, shortcut);
+                    moe_cache->nemo_laplace_set_tensors(il, shortcut, shortcut_logits);
+                }
                 int32_t tgt_blk = -1;
                 ggml_tensor * o_scale = nullptr, * o_bias = nullptr, * o_down = nullptr, * o_up = nullptr;
                 if (moe_cache->nemo_oracle_get(il, tgt_blk, o_scale, o_bias, o_down, o_up) &&
@@ -225,7 +233,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                     if (o_down && o_up) {
                         h_hat = ggml_add(ctx0, h_hat, ggml_mul_mat(ctx0, o_up, ggml_mul_mat(ctx0, o_down, cur)));
                     }
-                    auto * o_logits = ggml_mul_mat(ctx0, lt.ffn_gate_inp, h_hat);
+                    auto * o_logits = mm_bf16win(lt.ffn_gate_inp, h_hat);
                     auto * o_scores = ggml_add(ctx0, ggml_sigmoid(ctx0, o_logits), lt.ffn_exp_probs_b);
                     auto * o_topk   = ggml_top_k(ctx0, o_scores, hparams.n_expert_used(tgt_blk));
                     auto * o_topk_s = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, o_scores, 1, hparams.n_expert), o_topk);
@@ -298,7 +306,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(const std::function<ggml_t
             return shared;
         };
     }
-    auto * logits = probs_in ? probs_in : build_lora_mm(l.ffn_gate_inp, routed);
+    auto * logits = probs_in ? probs_in : mm_bf16win(l.ffn_gate_inp, routed);
     auto * latent = mm_bf16win(l.ffn_latent_down, routed);
     latent = build_moe_ffn(latent,
             l.ffn_gate_inp,
@@ -415,6 +423,10 @@ ggml_tensor * llama_model_nemochonk::graph::mm_bf16win(ggml_tensor * w, ggml_ten
     if (!ggml_is_contiguous(x)) {
         x = ggml_cont(ctx0, x);
     }
+    if (e->raw && e->raw->type == GGML_TYPE_BF16) {
+        ggml_tensor * rw = x->ne[1] > 1 ? ggml_cast(ctx0, e->raw, GGML_TYPE_F32) : e->raw;
+        return ggml_mul_mat(ctx0, rw, x);
+    }
     ggml_tensor * args[5] = { x, e->raw, e->codes, e->offsets, e->escapes };
     static char native[] = "nemo_bf16win_native";
     static char regular[] = "nemo_bf16win_mm";
@@ -422,6 +434,9 @@ ggml_tensor * llama_model_nemochonk::graph::mm_bf16win(ggml_tensor * w, ggml_ten
     auto * dst = ggml_custom_4d(ctx0, GGML_TYPE_F32, w->ne[1], x->ne[1], 1, 1, args, 5, nullptr, 1, op_id);
     dst->op_params[GGML_INTERNAL_OP_PARAMS] = (int32_t) e->base;
     dst->op_params[GGML_INTERNAL_OP_PARAMS + 1] = (int32_t) e->padded;
+    dst->op_params[GGML_INTERNAL_OP_PARAMS + 2] = e->c42 ? 1 : 0;
+    dst->op_params[GGML_INTERNAL_OP_PARAMS + 3] = e->row_base_off;
+    dst->op_params[GGML_INTERNAL_OP_PARAMS + 4] = e->row_off ? 1 : 0;
     return dst;
 }
 
