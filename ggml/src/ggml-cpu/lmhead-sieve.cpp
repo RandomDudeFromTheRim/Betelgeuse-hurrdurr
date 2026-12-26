@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -22,11 +23,12 @@
 namespace {
 
 struct SieveConfig {
-    bool    enabled   = false;
-    bool    use_norm  = true;
-    bool    verbose   = false;
-    int64_t top_k     = 2048;
-    int64_t min_vocab = 32768;
+    bool    enabled          = false;
+    bool    use_norm         = true;
+    bool    verbose          = false;
+    int64_t top_k            = 2048;
+    int64_t min_vocab        = 32768;
+    int64_t grammar_exact_mx = 8192; // exact vec_dot directly when grammar allows <= this many tokens
 };
 
 static int64_t parse_env_i64(const char * name, int64_t def_val) {
@@ -44,11 +46,12 @@ static int64_t parse_env_i64(const char * name, int64_t def_val) {
 
 static SieveConfig parse_sieve_config() {
     SieveConfig cfg;
-    cfg.enabled   = parse_env_i64("BEL_LMHEAD_SIEVE", 0) != 0;
-    cfg.use_norm  = parse_env_i64("BEL_LMHEAD_SIEVE_USE_NORM", 1) != 0;
-    cfg.verbose   = parse_env_i64("BEL_LMHEAD_SIEVE_VERBOSE", 0) != 0;
-    cfg.top_k     = std::max<int64_t>(64, parse_env_i64("BEL_LMHEAD_SIEVE_K", 2048));
-    cfg.min_vocab = std::max<int64_t>(1024, parse_env_i64("BEL_LMHEAD_SIEVE_MIN_VOCAB", 32768));
+    cfg.enabled          = parse_env_i64("BEL_LMHEAD_SIEVE", 0) != 0;
+    cfg.use_norm         = parse_env_i64("BEL_LMHEAD_SIEVE_USE_NORM", 1) != 0;
+    cfg.verbose          = parse_env_i64("BEL_LMHEAD_SIEVE_VERBOSE", 0) != 0;
+    cfg.top_k            = std::max<int64_t>(64, parse_env_i64("BEL_LMHEAD_SIEVE_K", 2048));
+    cfg.min_vocab        = std::max<int64_t>(1024, parse_env_i64("BEL_LMHEAD_SIEVE_MIN_VOCAB", 32768));
+    cfg.grammar_exact_mx = std::max<int64_t>(256, parse_env_i64("BEL_GRAMMAR_SIEVE_EXACT_MAX", 8192));
     return cfg;
 }
 
@@ -88,25 +91,32 @@ struct SieveEntry {
 
     // 1-bit sign matrix packed for AVX2 vpshufb:
     // layout: [n_blocks][n_byte_groups][32] bytes
-    // byte (vb, bg, lv) packs 8 consecutive sign bits for row v = vb*32 + lv:
-    //   lo nibble = channels [8*bg + 0 .. 8*bg + 3]
-    //   hi nibble = channels [8*bg + 4 .. 8*bg + 7]
     std::vector<uint8_t> w_lut_packed;
 
     // Per-row L2 norm ||w_v||_2 (padded to n_blocks * 32)
     std::vector<float> w_norm;
 
     // Per-op scratch buffers (coordinated via ggml_barrier across params->threadpool)
-    std::vector<int8_t>                lut_i8;     // [n_groups * 16]
-    std::vector<uint8_t>               h_quant;    // quantized src1 for exact vec_dot
-    std::vector<std::vector<ScoreIdx>> local_top;  // [nth]
+    std::vector<int8_t>                lut_i8;       // [n_groups * 16]
+    std::vector<uint8_t>               h_quant;      // quantized src1 for exact vec_dot
+    std::vector<std::vector<ScoreIdx>> local_top;    // [nth]
     std::vector<ScoreIdx>              merged_top;
     std::vector<int32_t>               cand_idx;
+
+    // Cached V-bit allow bitset for hybrid grammar + 1-bit sieve mode
+    uint64_t             allow_gen = 0;
+    std::vector<uint64_t> allow_bits;
+
+    // Lightweight stats for verbose mode
+    int64_t stat_exact_calls   = 0;
+    int64_t stat_hybrid_calls  = 0;
+    int64_t stat_exact_rows    = 0;
 };
 
-static std::mutex                              g_cache_mtx;
+static std::mutex                               g_cache_mtx;
 static std::vector<std::unique_ptr<SieveEntry>> g_cache;
-static SieveEntry *                            g_active_entry = nullptr;
+static SieveEntry *                             g_active_entry = nullptr;
+static std::vector<uint8_t>                     g_grammar_h_quant; // scratch for pure exact grammar mode (no 1-bit alloc!)
 
 static inline void sieve_barrier(const struct ggml_compute_params * params) {
     if (params->nth > 1 && params->threadpool != nullptr) {
@@ -127,7 +137,6 @@ static SieveEntry * get_or_create_entry(const struct ggml_tensor * src0, enum gg
         }
     }
 
-    // Cap cache size to avoid unbounded growth across model reloads
     if (g_cache.size() >= 4) {
         g_cache.erase(g_cache.begin());
     }
@@ -247,8 +256,6 @@ static void score_block_32(const uint8_t * blk,
     __m256i tot2 = _mm256_setzero_si256();
     __m256i tot3 = _mm256_setzero_si256();
 
-    // Chunk up to 64 byte-groups (128 nibbles, max 64 * 2 * 127 = 16,256 < 32,767)
-    // before widening int16 -> int32 so int16 never overflows for any hidden dim D.
     for (int64_t bg0 = 0; bg0 < n_byte_groups; bg0 += 64) {
         const int64_t bg_end = std::min<int64_t>(bg0 + 64, n_byte_groups);
         __m256i acc0 = _mm256_setzero_si256();
@@ -320,21 +327,25 @@ static void score_block_32(const uint8_t * blk,
 extern "C" bool ggml_cpu_lmhead_sieve_mul_mat(const struct ggml_compute_params * params,
                                               struct ggml_tensor * dst) {
     const SieveConfig & cfg = get_sieve_config();
-    if (!cfg.enabled) {
-        return false;
-    }
+    const struct ggml_lmhead_grammar_allow gallow = ggml_lmhead_get_grammar_allow();
 
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
 
-    // Eligibility: single-token decode (B=1) on large-vocab contiguous non-repacked projection
     if (src0 == nullptr || src1 == nullptr || src0->extra != nullptr) {
         return false;
     }
+
+    const bool has_grammar = (gallow.ids != nullptr && gallow.n_allowed > 0 && gallow.vocab_size == src0->ne[1]);
+    if (!cfg.enabled && !has_grammar) {
+        return false;
+    }
+
+    // Eligibility: single-token decode (B=1) on large-vocab contiguous non-repacked projection
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
-    if (src0->ne[1] < cfg.min_vocab || src0->ne[0] < 32 || (src0->ne[0] % 32) != 0) {
+    if ((!has_grammar && src0->ne[1] < cfg.min_vocab) || src0->ne[0] < 32 || (src0->ne[0] % 32) != 0) {
         return false;
     }
     if (src0->ne[2] != 1 || src0->ne[3] != 1 ||
@@ -353,12 +364,9 @@ extern "C" bool ggml_cpu_lmhead_sieve_mul_mat(const struct ggml_compute_params *
     if (traits_cpu == nullptr || traits_cpu->vec_dot == nullptr) {
         return false;
     }
-    const enum ggml_type vec_dot_type = traits_cpu->vec_dot_type;
+    const enum ggml_type vec_dot_type  = traits_cpu->vec_dot_type;
     const ggml_from_float_t from_float = ggml_get_type_traits_cpu(vec_dot_type)->from_float;
     if (vec_dot_type != GGML_TYPE_F32 && from_float == nullptr) {
-        return false;
-    }
-    if (src0->type != GGML_TYPE_F32 && ggml_get_type_traits(src0->type)->to_float == nullptr) {
         return false;
     }
     if ((src0->ne[0] % ggml_blck_size(src0->type)) != 0 ||
@@ -370,10 +378,56 @@ extern "C" bool ggml_cpu_lmhead_sieve_mul_mat(const struct ggml_compute_params *
     const int     nth = std::max(1, params->nth);
     const int64_t D   = src0->ne[0];
     const int64_t V   = src0->ne[1];
-    const int64_t K   = std::min<int64_t>(cfg.top_k, V);
+    float * dst_f32   = (float *) dst->data;
+
+    // Mode 1: Pure Exact Pre-lm_head Grammar Skip (100% mathematically lossless, zero 1-bit index needed!)
+    // Active when grammar allow-list is present AND either:
+    //  - BEL_LMHEAD_SIEVE=0 (always exact over allowed rows, skips all V - M forbidden rows), OR
+    //  - allowed count M <= grammar_exact_mx (faster & exact to dot M rows directly than scan 1-bit index).
+    if (has_grammar && (!cfg.enabled || gallow.n_allowed <= cfg.grammar_exact_mx)) {
+        if (ith == 0 && vec_dot_type != GGML_TYPE_F32) {
+            const size_t need = ggml_row_size(vec_dot_type, D);
+            if (g_grammar_h_quant.size() < need) {
+                g_grammar_h_quant.resize(need);
+            }
+            from_float((const float *) src1->data, g_grammar_h_quant.data(), D);
+        }
+
+        // Parallel init of dst[0..V) to -INFINITY (exact match with llama_grammar_apply_impl)
+        const int64_t v0 = (V * ith) / nth;
+        const int64_t v1 = (V * (ith + 1)) / nth;
+        const float   neg_inf = -std::numeric_limits<float>::infinity();
+        for (int64_t v = v0; v < v1; ++v) {
+            dst_f32[v] = neg_inf;
+        }
+        sieve_barrier(params);
+
+        // Parallel exact vec_dot strictly over the sorted grammar-valid row indices
+        const int64_t        M       = gallow.n_allowed;
+        const int64_t        c0      = (M * ith) / nth;
+        const int64_t        c1      = (M * (ith + 1)) / nth;
+        const size_t         nb01    = src0->nb[1];
+        const void *         h_vec   = (vec_dot_type == GGML_TYPE_F32) ? src1->data : (const void *) g_grammar_h_quant.data();
+        const ggml_vec_dot_t vec_dot = traits_cpu->vec_dot;
+
+        for (int64_t i = c0; i < c1; ++i) {
+            const int32_t v = gallow.ids[i];
+            const void * row_ptr = (const char *) src0->data + (size_t) v * nb01;
+            vec_dot((int) D, &dst_f32[v], 0, row_ptr, 0, h_vec, 0, 1);
+        }
+        sieve_barrier(params);
+        return true;
+    }
+
+    // Modes 2 & 3 need the 1-bit sign index (which requires to_float for non-F32 src0)
+    if (src0->type != GGML_TYPE_F32 && ggml_get_type_traits(src0->type)->to_float == nullptr) {
+        return false;
+    }
+
+    const int64_t K = std::min<int64_t>(cfg.top_k, has_grammar ? gallow.n_allowed : V);
 
     // Phase 0: Thread 0 looks up (or allocates) the cached 1-bit sign matrix,
-    // builds the L1 activation LUT, and quantizes src1 once for exact refinement.
+    // builds the L1 activation LUT, updates grammar allow-bitset if needed, and quantizes src1 once.
     if (ith == 0) {
         SieveEntry * entry = get_or_create_entry(src0, vec_dot_type, nth);
         g_active_entry = entry;
@@ -383,12 +437,21 @@ extern "C" bool ggml_cpu_lmhead_sieve_mul_mat(const struct ggml_compute_params *
         if (vec_dot_type != GGML_TYPE_F32) {
             from_float(h, entry->h_quant.data(), D);
         }
+
+        if (has_grammar && entry->allow_gen != gallow.generation) {
+            const size_t n_words = ((size_t) V + 63u) / 64u;
+            entry->allow_bits.assign(n_words, 0u);
+            for (int64_t i = 0; i < gallow.n_allowed; ++i) {
+                const uint32_t id = (uint32_t) gallow.ids[i];
+                entry->allow_bits[id >> 6] |= (uint64_t(1) << (id & 63u));
+            }
+            entry->allow_gen = gallow.generation;
+        }
     }
     sieve_barrier(params);
 
     SieveEntry * entry = g_active_entry;
 
-    // One-time parallel build of 1-bit packed weights + L2 row norms
     if (!entry->built) {
         build_entry_slice(entry, src0, ith, nth);
         sieve_barrier(params);
@@ -411,40 +474,71 @@ extern "C" bool ggml_cpu_lmhead_sieve_mul_mat(const struct ggml_compute_params *
     const int64_t vb0           = (n_blocks * ith) / nth;
     const int64_t vb1           = (n_blocks * (ith + 1)) / nth;
 
-    float * dst_f32 = (float *) dst->data;
-    auto &  heap    = entry->local_top[ith];
+    auto & heap = entry->local_top[ith];
     heap.clear();
     heap.reserve((size_t) K + 1u);
 
     const MinHeapCmp cmp{};
     float            s32[32];
-    const float      floor_val = -1e6f;
+    const float      floor_val = has_grammar ? -std::numeric_limits<float>::infinity() : -1e6f;
+    const uint64_t * allow_w   = has_grammar ? entry->allow_bits.data() : nullptr;
 
     for (int64_t vb = vb0; vb < vb1; ++vb) {
-        const uint8_t * blk = entry->w_lut_packed.data() + ((size_t) vb * (size_t) n_byte_groups) * 32u;
-        const float *   np  = entry->w_norm.data() + (size_t) vb * 32u;
-        score_block_32(blk, entry->lut_i8.data(), np, n_byte_groups, cfg.use_norm, s32);
-
         const int64_t v_base  = vb * 32;
         const int64_t v_count = std::min<int64_t>(32, V - v_base);
 
-        // Initialize this thread's disjoint slice of dst to finite floor
+        // Initialize this thread's disjoint slice of dst
         for (int64_t lv = 0; lv < v_count; ++lv) {
             dst_f32[v_base + lv] = floor_val;
         }
 
-        // Maintain exact per-thread top-K via min-heap
-        for (int64_t lv = 0; lv < v_count; ++lv) {
-            const float sc = s32[lv];
-            if ((int64_t) heap.size() < K) {
-                heap.push_back({ sc, (int32_t) (v_base + lv) });
-                if ((int64_t) heap.size() == K) {
-                    std::make_heap(heap.begin(), heap.end(), cmp);
+        // In hybrid grammar mode, skip entire 32-row block if all 32 rows are forbidden!
+        uint32_t blk_mask = 0xFFFFFFFFu;
+        if (has_grammar) {
+            const uint64_t word = allow_w[(size_t) (vb >> 1)];
+            blk_mask = (vb & 1) ? (uint32_t) (word >> 32) : (uint32_t) (word & 0xFFFFFFFFu);
+            if (blk_mask == 0u) {
+                continue;
+            }
+        }
+
+        const uint8_t * blk = entry->w_lut_packed.data() + ((size_t) vb * (size_t) n_byte_groups) * 32u;
+        const float *   np  = entry->w_norm.data() + (size_t) vb * 32u;
+        score_block_32(blk, entry->lut_i8.data(), np, n_byte_groups, cfg.use_norm, s32);
+
+        if (has_grammar) {
+            uint32_t m = blk_mask;
+            while (m) {
+                const int64_t lv = (int64_t) __builtin_ctz(m);
+                m &= (m - 1u);
+                if (lv >= v_count) {
+                    break;
                 }
-            } else if (sc > heap[0].score) {
-                std::pop_heap(heap.begin(), heap.end(), cmp);
-                heap.back() = { sc, (int32_t) (v_base + lv) };
-                std::push_heap(heap.begin(), heap.end(), cmp);
+                const float sc = s32[lv];
+                if ((int64_t) heap.size() < K) {
+                    heap.push_back({ sc, (int32_t) (v_base + lv) });
+                    if ((int64_t) heap.size() == K) {
+                        std::make_heap(heap.begin(), heap.end(), cmp);
+                    }
+                } else if (sc > heap[0].score) {
+                    std::pop_heap(heap.begin(), heap.end(), cmp);
+                    heap.back() = { sc, (int32_t) (v_base + lv) };
+                    std::push_heap(heap.begin(), heap.end(), cmp);
+                }
+            }
+        } else {
+            for (int64_t lv = 0; lv < v_count; ++lv) {
+                const float sc = s32[lv];
+                if ((int64_t) heap.size() < K) {
+                    heap.push_back({ sc, (int32_t) (v_base + lv) });
+                    if ((int64_t) heap.size() == K) {
+                        std::make_heap(heap.begin(), heap.end(), cmp);
+                    }
+                } else if (sc > heap[0].score) {
+                    std::pop_heap(heap.begin(), heap.end(), cmp);
+                    heap.back() = { sc, (int32_t) (v_base + lv) };
+                    std::push_heap(heap.begin(), heap.end(), cmp);
+                }
             }
         }
     }
@@ -476,17 +570,16 @@ extern "C" bool ggml_cpu_lmhead_sieve_mul_mat(const struct ggml_compute_params *
         for (size_t i = 0; i < k_use; ++i) {
             entry->cand_idx[i] = merged[i].idx;
         }
-        // Sort candidate row indices so Phase 3 reads src0 in monotonic memory order (better HW prefetch!)
         std::sort(entry->cand_idx.begin(), entry->cand_idx.end());
     }
     sieve_barrier(params);
 
     // Phase 3: Parallel exact vec_dot refinement on ONLY the top-K candidates
-    const int64_t       n_cand  = (int64_t) entry->cand_idx.size();
-    const int64_t       c0      = (n_cand * ith) / nth;
-    const int64_t       c1      = (n_cand * (ith + 1)) / nth;
-    const size_t        nb01    = src0->nb[1];
-    const void *        h_vec   = (vec_dot_type == GGML_TYPE_F32) ? src1->data : (const void *) entry->h_quant.data();
+    const int64_t        n_cand  = (int64_t) entry->cand_idx.size();
+    const int64_t        c0      = (n_cand * ith) / nth;
+    const int64_t        c1      = (n_cand * (ith + 1)) / nth;
+    const size_t         nb01    = src0->nb[1];
+    const void *         h_vec   = (vec_dot_type == GGML_TYPE_F32) ? src1->data : (const void *) entry->h_quant.data();
     const ggml_vec_dot_t vec_dot = traits_cpu->vec_dot;
 
     for (int64_t i = c0; i < c1; ++i) {

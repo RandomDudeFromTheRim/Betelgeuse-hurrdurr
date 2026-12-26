@@ -2978,6 +2978,17 @@ extern "C" {
     GGML_API void                          ggml_threadpool_params_init   (struct ggml_threadpool_params * p, int n_threads);
     GGML_API bool                          ggml_threadpool_params_match  (const struct ggml_threadpool_params * p0, const struct ggml_threadpool_params * p1);
 
+    // Pre-lm_head grammar allow-list registry (for lossless sparse lm_head skipping)
+    struct ggml_lmhead_grammar_allow {
+        const int32_t * ids;        // sorted valid token IDs [0 .. n_allowed-1]
+        int64_t         n_allowed;  // number of valid tokens (0 => inactive)
+        int64_t         vocab_size; // expected output vocab rows (must match src0->ne[1])
+        uint64_t        generation; // monotonic sequence counter
+    };
+
+    GGML_API void                             ggml_lmhead_set_grammar_allow(const int32_t * ids, int64_t n_allowed, int64_t vocab_size);
+    GGML_API struct ggml_lmhead_grammar_allow ggml_lmhead_get_grammar_allow(void);
+
 #ifdef  __cplusplus
 }
 #endif
