@@ -10,6 +10,7 @@
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "roshift-down.cuh"
+#include "h264-bitnest.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
@@ -2454,6 +2455,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             const ggml_tensor * src1 = up->src[1];
             const ggml_tensor * ids  = op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
 
+            if (op == GGML_OP_MUL_MAT) {
+                if (ggml_cuda_h264_bitnest_fused_glu(*cuda_ctx, gate->src[0], up->src[0], src1, glu,
+                        ggml_get_glu_op(glu), ggml_get_op_params_f32(glu, 3))) {
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
+                if (ggml_cuda_h264_bitnest_owns_tensor(gate->src[0]) || ggml_cuda_h264_bitnest_owns_tensor(up->src[0])) {
+                    continue;
+                }
+            }
+
             if (ggml_cuda_should_fuse_mul_mat_vec_f(up, gate)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
@@ -2543,6 +2556,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
 
         if (bias_op == GGML_OP_ADD && !ggml_are_same_shape(bias_node->src[0], bias_node->src[1])) {
+            continue;
+        }
+
+        if (op == GGML_OP_MUL_MAT && ggml_cuda_h264_bitnest_owns_tensor(src0)) {
             continue;
         }
 

@@ -76,6 +76,7 @@
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml-cuda/lmhead-sieve.cuh"
 #include "ggml-cuda/roshift-down.cuh"
+#include "ggml-cuda/h264-bitnest.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -2347,6 +2348,10 @@ bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0
         return false;
     }
 
+    if (ggml_cuda_h264_bitnest_mul_mat(ctx, src0, src1, dst)) {
+        return false;
+    }
+
     // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales
     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
         src0->type == GGML_TYPE_NVFP4 && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;
@@ -3538,7 +3543,9 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
              node->op == GGML_OP_MOE_SLOT_PREKICK) && node->src[0]->ne[1] != 1) {
             use_cuda_graph = false;
         }
-        if (ggml_cuda_lmhead_sieve_needs_graph_bypass(node) || ggml_cuda_roshift_down_needs_graph_bypass(node)) {
+        if (ggml_cuda_lmhead_sieve_needs_graph_bypass(node) ||
+            ggml_cuda_roshift_down_needs_graph_bypass(node) ||
+            ggml_cuda_h264_bitnest_needs_graph_bypass(node)) {
             use_cuda_graph = false;
         }
 
