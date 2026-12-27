@@ -123,11 +123,37 @@ static const float * get_or_init_mti_kbar(
     if (it != g_mti_map.end()) {
         return it->second->d_kbar;
     }
-    // Lock on the VERY FIRST write to this KV buffer so shifted and unshifted keys can NEVER
-    // coexist in the same cache_k (preserving 100.000% exact Softmax shift invariance).
+    // Initialize & freeze K_bar on the first full-prefix prefill (nt >= 16 starting at KV slot 0).
+    // Skipping nt < 16 cleanly ignores llama.cpp's 1-2 token startup warmup; checking idx0 == 0
+    // guarantees we NEVER mix unshifted early turns with shifted later turns in the same cache_k.
+    if (nt < 16) return nullptr;
+
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(ctx.stream(), &cap_status) == cudaSuccess &&
+        cap_status != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+
+    int64_t idx0 = -1;
+    if (src1->type == GGML_TYPE_I64) {
+        if (cudaMemcpyAsync(&idx0, src1->data, sizeof(int64_t), cudaMemcpyDeviceToHost, ctx.stream()) != cudaSuccess ||
+            cudaStreamSynchronize(ctx.stream()) != cudaSuccess) {
+            return nullptr;
+        }
+    } else if (src1->type == GGML_TYPE_I32) {
+        int32_t idx0_32 = -1;
+        if (cudaMemcpyAsync(&idx0_32, src1->data, sizeof(int32_t), cudaMemcpyDeviceToHost, ctx.stream()) != cudaSuccess ||
+            cudaStreamSynchronize(ctx.stream()) != cudaSuccess) {
+            return nullptr;
+        }
+        idx0 = (int64_t) idx0_32;
+    }
+
     auto entry = std::make_unique<MtiEntry>();
     entry->device = ctx.device;
-    if (nt < 8) {
+    if (idx0 != 0) {
+        // Earlier unshifted tokens occupy slots 0..idx0-1; permanently disable MTI for this buffer
+        // so shifted and unshifted keys can never coexist.
         g_mti_map.emplace(key, std::move(entry));
         return nullptr;
     }
