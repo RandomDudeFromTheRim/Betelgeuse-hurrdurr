@@ -2266,6 +2266,7 @@ void llama_grammar_accept_str(struct llama_grammar & grammar, const std::string 
     if (grammar.stacks.empty()) {
         throw std::runtime_error("Unexpected empty grammar stack after accepting piece: " + piece);
     }
+    grammar_sieve_on_accept(&grammar);
 }
 
 void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token token, const std::string & piece) {

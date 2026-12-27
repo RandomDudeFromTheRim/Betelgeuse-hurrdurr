@@ -493,19 +493,29 @@ video_timeline probe_timeline(const std::vector<uint8_t> & data, int timeout_sec
     };
     std::istringstream meta(probe("stream=width,height,duration:format=duration", "default=nw=1"));
     std::string line;
+    auto parse_double_safe = [](const std::string & s, double & val) -> bool {
+        if (s.empty() || s == "N/A") return false;
+        char * end = nullptr;
+        const double v = std::strtod(s.c_str(), &end);
+        if (end == s.c_str() || !std::isfinite(v)) return false;
+        val = v;
+        return true;
+    };
     video_timeline out;
     while (std::getline(meta, line)) {
-        if (line.rfind("width=", 0) == 0)  { out.width = std::stoi(line.substr(6)); }
-        if (line.rfind("height=", 0) == 0) { out.height = std::stoi(line.substr(7)); }
-        if (line.rfind("duration=", 0) == 0 && out.duration <= 0 && line.substr(9) != "N/A") {
-            out.duration = std::stod(line.substr(9));
+        if (line.rfind("width=", 0) == 0)  { out.width = std::atoi(line.substr(6).c_str()); }
+        if (line.rfind("height=", 0) == 0) { out.height = std::atoi(line.substr(7).c_str()); }
+        if (line.rfind("duration=", 0) == 0 && out.duration <= 0) {
+            double dur = 0.0;
+            if (parse_double_safe(line.substr(9), dur)) { out.duration = dur; }
         }
     }
     if (!std::isfinite(out.duration) || out.duration <= 0) { throw std::invalid_argument("invalid video duration"); }
     std::istringstream pts(probe("frame=best_effort_timestamp_time", "csv=p=0"));
     while (std::getline(pts, line)) {
         auto t = line.substr(0, line.find(','));
-        if (!t.empty()) { out.timestamps.push_back(std::stod(t)); }
+        double ts = 0.0;
+        if (parse_double_safe(t, ts)) { out.timestamps.push_back(ts); }
     }
     if (out.timestamps.empty()) { throw std::invalid_argument("video has no presentation timestamps"); }
     const double origin = out.timestamps.front();

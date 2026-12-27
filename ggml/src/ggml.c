@@ -8629,37 +8629,50 @@ static struct {
     int64_t   n_allowed;
     int64_t   vocab_size;
     uint64_t  generation;
-} g_lmhead_grammar_allow = { NULL, 0, 0, 0, 0 };
+    // Keep retired buffers alive so concurrent readers never observe a freed/reallocated pointer.
+    int32_t * retired[16];
+    int       n_retired;
+} g_lmhead_grammar_allow = { NULL, 0, 0, 0, 0, { NULL }, 0 };
 
 void ggml_lmhead_set_grammar_allow(const int32_t * ids, int64_t n_allowed, int64_t vocab_size) {
+    ggml_critical_section_start();
     if (ids == NULL || n_allowed <= 0 || vocab_size <= 0) {
         g_lmhead_grammar_allow.n_allowed  = 0;
         g_lmhead_grammar_allow.vocab_size = 0;
         g_lmhead_grammar_allow.generation++;
+        ggml_critical_section_end();
         return;
     }
     if (n_allowed > g_lmhead_grammar_allow.capacity) {
-        int32_t * next = (int32_t *) realloc(g_lmhead_grammar_allow.ids, (size_t) n_allowed * sizeof(int32_t));
+        const int64_t new_cap = n_allowed > 65536 ? n_allowed : 65536;
+        int32_t * next = (int32_t *) malloc((size_t) new_cap * sizeof(int32_t));
         if (next == NULL) {
             g_lmhead_grammar_allow.n_allowed  = 0;
             g_lmhead_grammar_allow.vocab_size = 0;
             g_lmhead_grammar_allow.generation++;
+            ggml_critical_section_end();
             return;
         }
+        if (g_lmhead_grammar_allow.ids != NULL && g_lmhead_grammar_allow.n_retired < 16) {
+            g_lmhead_grammar_allow.retired[g_lmhead_grammar_allow.n_retired++] = g_lmhead_grammar_allow.ids;
+        }
         g_lmhead_grammar_allow.ids      = next;
-        g_lmhead_grammar_allow.capacity = n_allowed;
+        g_lmhead_grammar_allow.capacity = new_cap;
     }
     memcpy(g_lmhead_grammar_allow.ids, ids, (size_t) n_allowed * sizeof(int32_t));
     g_lmhead_grammar_allow.n_allowed  = n_allowed;
     g_lmhead_grammar_allow.vocab_size = vocab_size;
     g_lmhead_grammar_allow.generation++;
+    ggml_critical_section_end();
 }
 
 struct ggml_lmhead_grammar_allow ggml_lmhead_get_grammar_allow(void) {
     struct ggml_lmhead_grammar_allow out;
+    ggml_critical_section_start();
     out.ids        = g_lmhead_grammar_allow.ids;
     out.n_allowed  = g_lmhead_grammar_allow.n_allowed;
     out.vocab_size = g_lmhead_grammar_allow.vocab_size;
     out.generation = g_lmhead_grammar_allow.generation;
+    ggml_critical_section_end();
     return out;
 }

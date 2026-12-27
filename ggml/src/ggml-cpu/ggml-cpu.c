@@ -1345,7 +1345,7 @@ static void ggml_compute_forward_mul_mat_scale(
     }
 }
 
-static bool ggml_cpu_macro_fuse_enabled = true;  // initialized once in ggml_cpu_init() via BEL_CPU_MACRO_FUSE
+static bool ggml_cpu_macro_fuse_enabled = false; // opt-in (BEL_CPU_MACRO_FUSE=1); global 32KB cache assumes single CPU context
 
 // L1-resident single-token (B=1) quantized activation cache shared across sibling
 // projections (e.g. Q, K, V, gate, up) within one graph execution.
@@ -4509,7 +4509,7 @@ void ggml_cpu_init(void) {
         }
         {
             const char * env = getenv("BEL_CPU_MACRO_FUSE");
-            ggml_cpu_macro_fuse_enabled = (env == NULL || atoi(env) != 0);
+            ggml_cpu_macro_fuse_enabled = (env != NULL && atoi(env) != 0);
         }
 
         is_first_call = false;

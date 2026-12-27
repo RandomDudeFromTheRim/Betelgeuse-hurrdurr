@@ -1183,12 +1183,10 @@ bool moe_pager::fetch_direct_io(int il, int e, void * dst_gate, size_t gate_byte
 bool moe_pager::commit(int il, int e, void * dst_gate, size_t gate_bytes,
                                   void * dst_up,     size_t up_bytes,
                                   void * dst_down,   size_t down_bytes) {
-    bool ok = false;
-    {
-        std::lock_guard<std::mutex> lock(mtx_);
-        ok = commit_locked(il, e, dst_gate, gate_bytes, dst_up, up_bytes, dst_down, down_bytes);
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!commit_locked(il, e, dst_gate, gate_bytes, dst_up, up_bytes, dst_down, down_bytes)) {
+        return false;
     }
-    if (!ok) return false;
     cudaStream_t ws = static_cast<cudaStream_t>(worker_stream());
     return ws != nullptr && cudaStreamSynchronize(ws) == cudaSuccess;
 }
@@ -1426,12 +1424,10 @@ void * moe_pager::worker_event() {
 bool moe_pager::fetch(int il, int e, void * dst_gate, size_t gate_bytes,
                                 void * dst_up,     size_t up_bytes,
                                 void * dst_down,   size_t down_bytes) {
-    bool ok = false;
-    {
-        std::lock_guard<std::mutex> lock(mtx_);
-        ok = commit_locked(il, e, dst_gate, gate_bytes, dst_up, up_bytes, dst_down, down_bytes);
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!commit_locked(il, e, dst_gate, gate_bytes, dst_up, up_bytes, dst_down, down_bytes)) {
+        return false;
     }
-    if (!ok) return false;
     cudaStream_t ws = static_cast<cudaStream_t>(worker_stream());
     return ws != nullptr && cudaStreamSynchronize(ws) == cudaSuccess;
 }

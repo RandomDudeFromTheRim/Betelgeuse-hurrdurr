@@ -473,13 +473,14 @@ static __global__ __launch_bounds__(256, 4) void k_spaghetti_underflow(
         const int                               V,
         const int                               K_min,
         const int                               K_max,
+        const int                               pass_idx,
         int32_t                  * __restrict__ d_cand_idx,
         uint32_t                 * __restrict__ d_count) {
     // 0.2 us early-return 99.9% of tokens when primary mu + 2.2*sigma board already passed >= 256 tokens!
     if ((int) (*d_count) >= K_min) return;
 
-    const float   t_hi    = d_thresh[0];
-    const float   t_lo    = d_thresh[1];
+    const float   t_hi    = d_thresh[pass_idx];
+    const float   t_lo    = d_thresh[pass_idx + 1];
     const int32_t max_row = (int32_t) ((*d_max_pair) & 0xFFFFFFFFULL);
     const int     stride  = gridDim.x * 256;
 
@@ -1002,7 +1003,9 @@ bool ggml_cuda_lmhead_sieve_mul_mat(ggml_backend_cuda_context & ctx,
         k_spaghetti_compact<<<hist_blocks, 256, 0, stream>>>(
             entry->d_scores, entry->d_thresh, entry->d_max_pair, V, K_max, entry->d_cand_idx, entry->d_count);
         k_spaghetti_underflow<<<hist_blocks, 256, 0, stream>>>(
-            entry->d_scores, entry->d_thresh, entry->d_max_pair, V, 256, K_max, entry->d_cand_idx, entry->d_count);
+            entry->d_scores, entry->d_thresh, entry->d_max_pair, V, 256, K_max, 0, entry->d_cand_idx, entry->d_count);
+        k_spaghetti_underflow<<<hist_blocks, 256, 0, stream>>>(
+            entry->d_scores, entry->d_thresh, entry->d_max_pair, V, 256, K_max, 1, entry->d_cand_idx, entry->d_count);
     } else {
         k_hist_1024<<<hist_blocks, 256, 0, stream>>>(entry->d_scores, entry->d_minmax, V, entry->d_hist);
         k_find_thresh_1024<<<1, 256, 0, stream>>>(entry->d_hist, entry->d_minmax, K, entry->d_thresh);

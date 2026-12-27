@@ -1,6 +1,7 @@
 #include "set-rows.cuh"
 #include "cpy-utils.cuh"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -10,7 +11,7 @@
 namespace {
 
 struct MtiConfig {
-    bool enabled = true;
+    bool enabled = false; // opt-in (BEL_KV_MTI=1) until moved into llama_kv_cache with softcap/attn_sinks guards
     bool verbose = false;
 };
 
@@ -88,15 +89,11 @@ struct MtiKeyHash {
 struct MtiEntry {
     int device = -1;
     float * d_kbar = nullptr;
-    ~MtiEntry() {
-        if (d_kbar) {
-            if (device >= 0) cudaSetDevice(device);
-            cudaFree(d_kbar);
-        }
-    }
+    // Intentionally omit cudaFree in static teardown: CUDA runtime may already be unloaded at process exit.
 };
 
 static std::mutex g_mti_mtx;
+static std::atomic<bool> g_mti_has_entries{false};
 static std::unordered_map<MtiKey, std::unique_ptr<MtiEntry>, MtiKeyHash> g_mti_map;
 
 static const float * get_or_init_mti_kbar(
@@ -116,6 +113,9 @@ static const float * get_or_init_mti_kbar(
 
     const int64_t D  = src0->ne[0];
     const int64_t nt = src0->ne[1];
+    if (nt < 16 && !g_mti_has_entries.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
     const MtiKey key{ ctx.device, dst->data, D };
 
     std::lock_guard<std::mutex> lock(g_mti_mtx);
@@ -170,6 +170,7 @@ static const float * get_or_init_mti_kbar(
     }
     const float * ptr = entry->d_kbar;
     g_mti_map.emplace(key, std::move(entry));
+    g_mti_has_entries.store(true, std::memory_order_release);
     return ptr;
 }
 

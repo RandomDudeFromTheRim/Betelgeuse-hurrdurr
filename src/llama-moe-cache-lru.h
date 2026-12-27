@@ -205,7 +205,7 @@ struct moe_cache_lru {
     }
 
     void s3_rebalance_quotas() {
-        if (!use_skew_quota || n_layer <= 0) return;
+        if (n_layer <= 0) return;
         const int32_t dyn_cap = std::max<int32_t>(0, n_slots - fixed);
         if (use_hll_adaptive && dyn_cap >= 16 && s3_steps > 0) {
             const double uniq_est = s3_hll_estimate_and_reset();
@@ -214,6 +214,7 @@ struct moe_cache_lru {
             else if (ratio > 1.4) s3_small_pct = 15;
             else                  s3_small_pct = 5;
         }
+        if (!use_skew_quota) return;
         const int32_t main_cap = std::max<int32_t>(1, dyn_cap - s3_small_cap());
         // Count actually-active (recently hit, freq > 0) main slots per layer rather than total hits:
         // a narrow layer with 16 experts gets high hit volume even with 16 slots and should NOT steal

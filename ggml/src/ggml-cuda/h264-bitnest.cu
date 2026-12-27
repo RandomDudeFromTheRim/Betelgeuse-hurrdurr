@@ -140,7 +140,8 @@ static int h264_tensor_group(const ggml_tensor * w, const H264Config & cfg, int 
     if (il < cfg.min_layer || il > cfg.max_layer) return 0;
     const int64_t K = w->ne[0];
     const int64_t M = w->ne[1];
-    if (K < 2048 || M < 1024 || (K % 64) != 0) return 0;
+    // Require (M % 16) == 0 so every 32-lane warp calling __shfl_xor_sync(0xFFFFFFFFu) has full active lanes.
+    if (K < 2048 || M < 1024 || (K % 64) != 0 || (M % 16) != 0) return 0;
     // Ensure in-place BitNest layout fits strictly inside ggml_nbytes(w)
     const size_t n_blk = (size_t) M * (size_t) (K >> 6);
     const size_t bn_bytes = n_blk * (4 * sizeof(uint64_t) + sizeof(half));
