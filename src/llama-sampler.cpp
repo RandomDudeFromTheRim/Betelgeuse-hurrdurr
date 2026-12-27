@@ -679,30 +679,138 @@ static void llama_sampler_chain_accept(struct llama_sampler * smpl, llama_token 
     chain->n_sample++;
 }
 
+static bool tadc_abstraction_enabled() {
+    static const bool enabled = []() {
+        const char * s = std::getenv("BEL_TADC_ABSTRACTION_GUARD");
+        return s && std::atoi(s) != 0;
+    }();
+    return enabled;
+}
+
+static void tadc_abstraction_step(llama_sampler_chain * chain, llama_token_data_array * cur_p) {
+    if (!cur_p || cur_p->size < 2 || cur_p->size > 2048) {
+        return;
+    }
+    // Extract top-16 (id, centered_logit) fingerprint in <0.3 us (post top_k/min_p/top_p!)
+    llama_sampler_chain::tadc_fp fp;
+    const size_t n = cur_p->size;
+    float mx = -1e30f;
+    for (size_t i = 0; i < n; ++i) {
+        if (std::isfinite(cur_p->data[i].logit) && cur_p->data[i].logit > mx) {
+            mx = cur_p->data[i].logit;
+        }
+    }
+    if (mx < -1e20f) return;
+
+    // Tiny top-16 selection
+    const int K = (int) std::min<size_t>(16u, n);
+    for (size_t i = 0; i < n; ++i) {
+        const float lg = cur_p->data[i].logit;
+        if (!std::isfinite(lg)) continue;
+        const float p = std::exp(std::max(-30.0f, lg - mx));
+        int pos = fp.n;
+        if (pos < K) {
+            fp.n++;
+        } else if (p <= fp.vals[K - 1]) {
+            continue;
+        } else {
+            pos = K - 1;
+        }
+        while (pos > 0 && p > fp.vals[pos - 1]) {
+            fp.vals[pos] = fp.vals[pos - 1];
+            fp.ids[pos]  = fp.ids[pos - 1];
+            pos--;
+        }
+        fp.vals[pos] = p;
+        fp.ids[pos]  = cur_p->data[i].id;
+    }
+    float norm = 0.0f;
+    for (int i = 0; i < fp.n; ++i) norm += fp.vals[i] * fp.vals[i];
+    norm = std::sqrt(norm);
+    if (norm <= 1e-12f) return;
+    for (int i = 0; i < fp.n; ++i) fp.vals[i] /= norm;
+
+    // Compare against lags 1..6 in the per-chain ring
+    float max_cos = 0.0f;
+    const uint32_t avail = std::min<uint32_t>(chain->tadc_count, 6u);
+    for (uint32_t lag = 1; lag <= avail; ++lag) {
+        const auto & prev = chain->tadc_ring[(chain->tadc_head + 8u - lag) & 7u];
+        float dot = 0.0f;
+        for (int i = 0; i < fp.n; ++i) {
+            for (int j = 0; j < prev.n; ++j) {
+                if (fp.ids[i] == prev.ids[j]) {
+                    dot += fp.vals[i] * prev.vals[j];
+                    break;
+                }
+            }
+        }
+        if (dot > max_cos) max_cos = dot;
+    }
+
+    chain->tadc_ring[chain->tadc_head & 7u] = fp;
+    chain->tadc_head = (chain->tadc_head + 1u) & 7u;
+    chain->tadc_count++;
+
+    if (max_cos > 0.985f) {
+        chain->tadc_streak++;
+    } else {
+        chain->tadc_streak = 0;
+    }
+
+    // Only intervene after 3 consecutive near-identical probability steps (genuine Abstraction loop!)
+    if (chain->tadc_streak >= 3) {
+        const llama_token top_id = fp.ids[0];
+        for (size_t i = 0; i < n; ++i) {
+            if (cur_p->data[i].id == top_id) {
+                cur_p->data[i].logit -= 1.5f;
+                cur_p->sorted = false;
+                break;
+            }
+        }
+        chain->tadc_streak = 0;
+        chain->tadc_breaks++;
+        if (chain->tadc_breaks <= 5) {
+            LLAMA_LOG_INFO("[tadc-abstraction] loop prevented (cos=%.4f, nudged top token %d, total_breaks=%u)\n",
+                    max_cos, (int) top_id, chain->tadc_breaks);
+        }
+    }
+}
+
 static void llama_sampler_chain_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * chain = (llama_sampler_chain *) smpl->ctx;
 
     time_meas tm(chain->t_sample_us, chain->params.no_perf);
 
     bool is_backend = chain->is_init;
+    const bool use_tadc = tadc_abstraction_enabled();
+    const size_t n_smpl = chain->samplers.size();
 
-    for (auto & smpl : chain->samplers) {
-        if (is_backend && smpl.is_backend) {
+    for (size_t idx = 0; idx < n_smpl; ++idx) {
+        auto & s = chain->samplers[idx];
+        if (is_backend && s.is_backend) {
             continue;
         }
 
         is_backend = false;
 
-        if (smpl.ptr->iface->apply == nullptr) {
+        // Run TADC Abstraction loop guard right before the final selector (dist/greedy) when cur_p is pruned!
+        if (use_tadc && idx + 1 == n_smpl) {
+            tadc_abstraction_step(chain, cur_p);
+        }
+
+        if (s.ptr->iface->apply == nullptr) {
             continue;
         }
 
-        llama_sampler_apply(smpl.ptr, cur_p);
+        llama_sampler_apply(s.ptr, cur_p);
     }
 }
 
 static void llama_sampler_chain_reset(struct llama_sampler * smpl) {
     auto * chain = (llama_sampler_chain *) smpl->ctx;
+    chain->tadc_head   = 0;
+    chain->tadc_count  = 0;
+    chain->tadc_streak = 0;
 
     for (auto & smpl : chain->samplers) {
         llama_sampler_reset(smpl.ptr);

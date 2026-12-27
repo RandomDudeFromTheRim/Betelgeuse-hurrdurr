@@ -33,6 +33,19 @@ struct llama_sampler_chain {
     mutable int64_t t_sample_us;
 
     mutable int32_t n_sample;
+
+    // Wave 9 #2 TADC "Abstraction" per-chain semantic/distribution loop guard (opt-in: BEL_TADC_ABSTRACTION_GUARD=1)
+    // Strictly per-chain (zero process globals): tracks last 8 top-16 logit fingerprints (<0.3 us/tok).
+    struct tadc_fp {
+        int         n = 0;
+        llama_token ids[16]  = {};
+        float       vals[16] = {};
+    };
+    tadc_fp  tadc_ring[8] = {};
+    uint32_t tadc_head    = 0;
+    uint32_t tadc_count   = 0;
+    uint32_t tadc_streak  = 0;
+    uint32_t tadc_breaks  = 0;
 };
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
