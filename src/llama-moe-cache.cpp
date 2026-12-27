@@ -1139,10 +1139,11 @@ struct llama_moe_cache::impl {
                     g.lru.use_skew_quota = !sq || std::atoi(sq) != 0;
                     if (const char * sp = std::getenv("BEL_MOE_S3FIFO_SMALL_PCT"); sp && *sp) {
                         g.lru.s3_small_pct = std::max(5, std::min(30, std::atoi(sp)));
+                        g.lru.use_hll_adaptive = false;
                     }
                     g.lru.s3_reset_dynamic();
-                    LLAMA_LOG_INFO("%s: S3-FIFO dynamic cache enabled (small=%d%%, skew_quota=%d)\n",
-                        __func__, g.lru.s3_small_pct, (int) g.lru.use_skew_quota);
+                    LLAMA_LOG_INFO("%s: S3-FIFO dynamic cache enabled (small=%d%%, skew_quota=%d, hll_adaptive=%d)\n",
+                        __func__, g.lru.s3_small_pct, (int) g.lru.use_skew_quota, (int) g.lru.use_hll_adaptive);
                 }
             }
             if (model.arch == LLM_ARCH_NEMOCHONK) {
