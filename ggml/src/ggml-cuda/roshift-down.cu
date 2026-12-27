@@ -55,11 +55,26 @@ struct RoShiftConfig {
     size_t     vram_reserve = 256ULL * 1024 * 1024;
 };
 
+static float parse_float_c_rs(const char * s) {
+    if (!s) return 0.0f;
+    while (*s == ' ' || *s == '\t') ++s;
+    float sign = 1.0f;
+    if (*s == '-') { sign = -1.0f; ++s; } else if (*s == '+') { ++s; }
+    double val = 0.0;
+    while (*s >= '0' && *s <= '9') { val = val * 10.0 + (*s - '0'); ++s; }
+    if (*s == '.' || *s == ',') {
+        ++s;
+        double frac = 0.1;
+        while (*s >= '0' && *s <= '9') { val += (*s - '0') * frac; frac *= 0.1; ++s; }
+    }
+    return (float) (sign * val);
+}
+
 static const RoShiftConfig & get_roshift_config() {
     static const RoShiftConfig cfg = []() {
         RoShiftConfig c;
         if (const char * s = std::getenv("BEL_ROSHIFT_DOWN")) {
-            float v = std::strtof(s, nullptr);
+            float v = parse_float_c_rs(s);
             if (v > 0.01f && v <= 0.85f) {
                 c.enabled  = true;
                 c.sparsity = v;
