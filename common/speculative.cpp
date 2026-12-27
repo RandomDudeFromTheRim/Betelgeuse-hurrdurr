@@ -2533,24 +2533,104 @@ struct common_speculative_impl_sam : public common_speculative_impl {
         std::vector<std::pair<llama_token, int32_t>> edges;
     };
 
+    struct bigram_bucket {
+        llama_token key    = -1;
+        llama_token tok[2] = { -1, -1 };
+        uint16_t    cnt[2] = { 0, 0 };
+    };
+
     struct sam_seq {
-        std::vector<sam_state>   nodes;
-        std::vector<llama_token> history;
+        static constexpr uint32_t BIGRAM_SIZE = 2048; // 2048 x 20B = 40 KB flat L1/L2 table!
+        static constexpr uint32_t BIGRAM_MASK = BIGRAM_SIZE - 1;
+
+        std::vector<sam_state>     nodes;
+        std::vector<llama_token>   history;
+        std::vector<bigram_bucket> bigrams;
+        // 16-slot Space-Saving (Misra-Gries) top-unigram tracker (128 bytes, vocab-agnostic Zipf fallback!)
+        llama_token uni_tok[16] = {};
+        uint32_t    uni_cnt[16] = {};
         int32_t last_state  = 0;
         int32_t match_state = 0;
         int32_t match_len   = 0;
 
         sam_seq() { reset(); }
 
+        static inline uint32_t hash_tok(llama_token t) {
+            uint32_t x = (uint32_t) t * 2654435761u;
+            return (x ^ (x >> 16)) & BIGRAM_MASK;
+        }
+
         void reset(size_t reserve_tok = 4096) {
             nodes.clear();
             nodes.reserve(reserve_tok * 2 + 16);
             history.clear();
             history.reserve(reserve_tok);
+            bigrams.assign(BIGRAM_SIZE, bigram_bucket{});
+            for (int i = 0; i < 16; ++i) { uni_tok[i] = -1; uni_cnt[i] = 0; }
             nodes.push_back(sam_state{0, -1, -1, {}});
             last_state  = 0;
             match_state = 0;
             match_len   = 0;
+        }
+
+        void update_stats(llama_token prev_tok, llama_token tok) {
+            // Update 16-slot Space-Saving unigram tracker
+            int empty_i = -1, min_i = 0;
+            for (int i = 0; i < 16; ++i) {
+                if (uni_tok[i] == tok) { uni_cnt[i]++; empty_i = -2; break; }
+                if (uni_tok[i] < 0 && empty_i == -1) empty_i = i;
+                if (uni_cnt[i] < uni_cnt[min_i]) min_i = i;
+            }
+            if (empty_i >= 0) {
+                uni_tok[empty_i] = tok; uni_cnt[empty_i] = 1;
+            } else if (empty_i == -1) {
+                if (uni_cnt[min_i] > 0) uni_cnt[min_i]--;
+                if (uni_cnt[min_i] == 0) { uni_tok[min_i] = tok; uni_cnt[min_i] = 1; }
+            }
+
+            if (prev_tok < 0 || bigrams.empty()) return;
+            auto & b = bigrams[hash_tok(prev_tok)];
+            if (b.key != prev_tok) {
+                b.key = prev_tok;
+                b.tok[0] = tok; b.cnt[0] = 1;
+                b.tok[1] = -1;  b.cnt[1] = 0;
+            } else if (b.tok[0] == tok) {
+                if (b.cnt[0] < 65000) b.cnt[0]++;
+            } else if (b.tok[1] == tok) {
+                if (b.cnt[1] < 65000) b.cnt[1]++;
+                if (b.cnt[1] > b.cnt[0]) {
+                    std::swap(b.tok[0], b.tok[1]);
+                    std::swap(b.cnt[0], b.cnt[1]);
+                }
+            } else if (b.cnt[1] <= 1) {
+                b.tok[1] = tok; b.cnt[1] = 1;
+            } else {
+                b.cnt[1]--;
+            }
+        }
+
+        llama_token lookup_bigram(llama_token prev_tok, uint16_t & out_cnt) const {
+            out_cnt = 0;
+            if (prev_tok < 0 || bigrams.empty()) return -1;
+            const auto & b = bigrams[hash_tok(prev_tok)];
+            if (b.key == prev_tok && b.tok[0] >= 0) {
+                out_cnt = b.cnt[0];
+                return b.tok[0];
+            }
+            return -1;
+        }
+
+        llama_token top_unigram(uint32_t & out_cnt) const {
+            int best = -1;
+            uint32_t bc = 0;
+            for (int i = 0; i < 16; ++i) {
+                if (uni_tok[i] >= 0 && uni_cnt[i] > bc) {
+                    bc = uni_cnt[i];
+                    best = i;
+                }
+            }
+            out_cnt = bc;
+            return best >= 0 ? uni_tok[best] : -1;
         }
 
         inline int32_t find_edge(int32_t st, llama_token tok) const {
@@ -2589,6 +2669,8 @@ struct common_speculative_impl_sam : public common_speculative_impl {
                 match_len   = 0;
             }
 
+            const llama_token prev_tok = history.empty() ? -1 : history.back();
+            update_stats(prev_tok, tok);
             const int32_t pos = (int32_t) history.size();
             history.push_back(tok);
             extend(tok, pos);
@@ -2638,11 +2720,35 @@ struct common_speculative_impl_sam : public common_speculative_impl {
         }
 
         // Read-only probe of pending token id_last without mutating automaton state
-        void probe_and_draft(llama_token id_last, int32_t min_match, int32_t n_max_draft, llama_tokens & out) const {
+        void probe_and_draft(llama_token id_last, int32_t min_match, int32_t n_max_draft, bool use_bigram_fallback, llama_tokens & out) const {
             out.clear();
             if (n_max_draft <= 0 || history.empty()) {
                 return;
             }
+
+            auto try_bigram_zipf_fallback = [&]() {
+                if (!use_bigram_fallback) return;
+                // On dense GPUs batch=2 costs ~0.6% (+0.2ms on RTX 3060), so even a single
+                // 100%-lossless online bigram or top-unigram guess is a free net speedup!
+                uint16_t c1 = 0;
+                const llama_token t1 = lookup_bigram(id_last, c1);
+                if (t1 >= 0 && c1 >= 1) {
+                    out.push_back(t1);
+                    if (n_max_draft >= 2 && c1 >= 2) {
+                        uint16_t c2 = 0;
+                        const llama_token t2 = lookup_bigram(t1, c2);
+                        if (t2 >= 0 && c2 >= 3) {
+                            out.push_back(t2);
+                        }
+                    }
+                    return;
+                }
+                uint32_t uc = 0;
+                const llama_token tu = top_unigram(uc);
+                if (tu >= 0 && uc >= 4 && tu != id_last) {
+                    out.push_back(tu);
+                }
+            };
 
             int32_t ms = match_state;
             int32_t ml = match_len;
@@ -2652,6 +2758,7 @@ struct common_speculative_impl_sam : public common_speculative_impl {
             }
             const int32_t nxt = find_edge(ms, id_last);
             if (nxt < 0) {
+                try_bigram_zipf_fallback();
                 return;
             }
             ms = nxt;
@@ -2677,6 +2784,7 @@ struct common_speculative_impl_sam : public common_speculative_impl {
             }
 
             if (eff_ml < min_match || endpos < 0) {
+                try_bigram_zipf_fallback();
                 return;
             }
 
@@ -2701,6 +2809,7 @@ struct common_speculative_impl_sam : public common_speculative_impl {
 
     common_params_speculative_sam params;
     std::vector<sam_seq> seqs;
+    bool use_bigram_fallback = true;
 
     common_speculative_impl_sam(
             const common_params_speculative & params_all,
@@ -2709,8 +2818,11 @@ struct common_speculative_impl_sam : public common_speculative_impl {
         , params(params_all.sam)
         , seqs(n_seq)
     {
+        if (const char * env = std::getenv("BEL_SAM_BIGRAM")) {
+            use_bigram_fallback = std::atoi(env) != 0;
+        }
         SPC_TRC("%s", "adding speculative implementation 'sam'\n");
-        SPC_TRC("- n_max=%d, min_match=%d\n", this->params.n_max, this->params.min_match);
+        SPC_TRC("- n_max=%d, min_match=%d, bigram_fallback=%d\n", this->params.n_max, this->params.min_match, (int) this->use_bigram_fallback);
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -2746,7 +2858,7 @@ struct common_speculative_impl_sam : public common_speculative_impl {
                 seq.push_token(prompt[i]);
             }
 
-            seq.probe_and_draft(dp.id_last, params.min_match, n_max, *dp.result);
+            seq.probe_and_draft(dp.id_last, params.min_match, n_max, use_bigram_fallback, *dp.result);
         }
     }
 

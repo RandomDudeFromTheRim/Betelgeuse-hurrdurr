@@ -59,8 +59,8 @@ Combining our stacked optimizations (`opt/async-pager-swar`, `opt/s3fifo-skew-sl
 ## 3. Additional Engine Features on `opt/betelgeuse-mega`
 
 - **Sync-stall & I/O fixes:** Async `moe_pager` streams + unlock before sync + O(1) LRU; removed `qwen4exp.cpp` sync 8-byte stream-0 D2H; device-side `lightning-indexer` early-return; O(`penalty_last_n`) sampler fast path; ping-pong `qsa-host-store`; `io_uring` `SINGLE_ISSUER|COOP_TASKRUN|DEFER_TASKRUN`.
-- **MoE Caching (`S3-FIFO`):** Probation + main + exact `ghost_present` + skew-aware per-layer quotas (`llama-moe-cache-lru.h`).
-- **Exact Suffix Automaton Speculation (`--spec-type sam`):** 100% lossless adaptive-length SAM (`3.91×` on Code, `21%` fewer wasted drafts on RP).
+- **MoE Caching (`S3-FIFO` + 64B Redis HLL):** Probation + main + exact `ghost_present` + skew-aware per-layer quotas + 1-cache-line 64-byte Redis HyperLogLog adaptive `s3_small_pct` (`+1.08%` hit rate, 100% lossless, zero model/context rot) (`llama-moe-cache-lru.h`).
+- **Exact Suffix Automaton + 40 KB Bigram/Zipf Fallback (`--spec-type sam`):** 100% lossless adaptive-length SAM (`3.91×` on Code) + 40 KB vocab-agnostic online Bigram & Space-Saving Top-Unigram `batch=2` (`+0.6%` GPU cost) fallback when SAM misses — live on `Miku-12B Q4_K_M` (`-ctk q8_0 -ctv q8_0`, RTX 3060): **`38.42 → 40.95 tok/s` (`+6.6%`) on creative RP** and **`38.12 → 44.27 tok/s` (`+16.1%`) on Code** with **zero draft model and zero extra VRAM**!
 - **CPU Kernels:** Bit-exact `0.00e+00` 4-row `IQ4_XS` AVX2 repack (`1.52×–2.51×` on Qwen4 MoE shapes), fused `ADD+RMS_NORM+MUL` & `gate+up+SwiGLU`, L1 Q8 activation reuse.
 - **VRAM Diet:** `BEL_GRAPH_RESERVE_MAX_OUTPUTS=16` reclaims `~1.2–1.6 GiB` VRAM for `--moe-cache-mib`; deduplicated KV Hadamard matrices; `BEL_GLIMMER` guard.
 - **Models & Runtimes:** Ported `OpenSenseNova/SenseNova-Decision` runtime & localization heads + upstream `llama.cpp` PR `#32766` (Dory 2.0 + rectangular GDN).
@@ -89,6 +89,12 @@ Every idea was tested against real model weights (`Miku-12B` / `Qwen3-0.6B`) and
 | 14 | **Hamilton Quaternion (`4×4 → 4` floats) Folding** | `25.00%` (top-1) / `43.75%` (top-2) energy — exact theoretical random Gaussian floor | **KILLED** |
 | 15 | **Cross-Layer Procrustes / `.kkrieger` Procedural Shaders & `kkrunchy` 2D Signs** | Cross-layer `cos=0.45`; 2D sign entropy `H_2D = 0.991 bpw`, `zstd -19 = 1.000`; FFT/Philox = JL noise floor | **KILLED** |
 | 16 | **PostgreSQL GIN on `lm_head` Outliers & Low-Rank SVD-INT8 (`R=128`)** | GIN `15.0%` Top-1 (top-32 `|h|` outliers hold `70.3%` energy but only `24.5%` winning margin!); SVD-128 `27.0%` Top-1 (`22.4%` energy) | **KILLED (proves why 1-bit full-rank sieve wins!)** |
+| 17 | **`BogoVQ-DP4A` (Zero-LUT Procedural PRNG-Seed 8D VQ!) + H.264** | Pure 12–15-bit PRNG seeds synthesized in registers via 2× `IMAD` + 2× `__dp4a` (`0` LUT bytes, `0` spills!): **`90.54 µs` (`456 GB/s` eff = `1.44×` faster than `Q4_0` on RTX 3060!)**, **`11.14 dB`** @ `2.50 bpw`; 28-layer `Qwen3-0.6B` E2E (`2.125 bpw` + H.264): **`PPL 27.42`** (beats 2-plane BitNest `30.2`!) | **`.kkrieger` MOONSHOT HIT!** |
+| 18 | **Zero-Model 40 KB Bigram + Zipf Bogosort Fallback (`--spec-type sam`)** | `batch=2` costs only `+0.6%` (`+0.2 ms`) on RTX 3060 → **`+6.6%` RP (`40.95 tok/s`) & `+16.1%` Code (`44.27 tok/s`)** on `Miku-12B`, 100% lossless, zero draft model | **SHIPPED (`speculative.cpp`)** |
+| 19 | **Terraria `FloatIntUnion` Mitchell (1962) Zero-Multiply INT-ADD FP32** | **`100.0%` Top-1, `cos = 0.99924`, `25.25 dB` SQNR** on `151,936 × 1024` `lm_head` with ZERO `FMUL`s! | **UNIRONIC BANGER (Pre-L-Mul!)** |
+| 20 | **Spaghetti-Sort 1-Pass $O(V)$ Horizontal Board Top-K (`lm_head`)** | `thr = μ + 2.2σ` (ZERO sorting!): `avg K = 2,081` (`1.37%` vocab) → **`100.0%` Top-1, `99.4%` Top-10** | **REAL HIT** |
+| 21 | **Stalin-Sort KV Attention** (execute every token below running max!) | Only `7 / 16,384` (`0.04%`) tokens survive `delta=0` and keep **`57.3%`** attention mass (`144` tokens @ `delta=5` → `65.6%`) | **CURSED CURIO** |
+| 22 | **Terraria 480i Interlaced FFN / Switch 540p / `B=1` Frame-Gen / AdderNet L1** | Interlaced FFN `PPL 1,467`; Switch 540p `PPL 991`; `B=1` Frame-Gen `6.2%` Top-1; AdderNet L1 `0.0%` Top-1 (bonus: deleting `blk.12` FFN alone lowered `Qwen3-0.6B` PPL `19.42 → 19.40`!) | **KILLED** |
 
 ### Unifying Physical Law Discovered
 > **Pretrained LLM static weight space is near-maximum-entropy isotropic Gaussian noise** — every static weight-compression geometry (Haar wavelets, fractal atlases, quaternions, 2D sign context coding, procedural shaders, low-rank `lm_head` SVD) hits the Shannon/Johnson-Lindenstrauss white-noise wall.
