@@ -9,6 +9,7 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "roshift-down.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
@@ -2543,6 +2544,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
         if (bias_op == GGML_OP_ADD && !ggml_are_same_shape(bias_node->src[0], bias_node->src[1])) {
             continue;
+        }
+
+        if (op == GGML_OP_MUL_MAT &&
+                ggml_cuda_roshift_down_mul_mat(*cuda_ctx, src0, src1, bias_node, bias_tensor)) {
+            fused_mul_mat_vec = true;
+            fused_node_count  = 2;
+            break;
         }
 
         ggml_cuda_mm_fusion_args_host fusion_data{};
