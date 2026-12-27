@@ -67,12 +67,13 @@ Combining our stacked optimizations (`opt/async-pager-swar`, `opt/s3fifo-skew-sl
   - Live `Miku-12B` CUDA PPL (`F16 = 9.8244`): `Q4_0/Q4_0` Raw `9.8113` → SNR-Gated MTI **`9.8228`** (zero regression; decode `30.90 → 31.01 tok/s`).
 - **Bulletproof Dewdney 1984 Spaghetti-Sort (`BEL_LMHEAD_SIEVE_SPAGHETTI=1`, default ON when `BEL_LMHEAD_SIEVE=1`):** Replaces GPU histogram/radix sort in `lmhead-sieve.cu` with a single-pass horizontal board (`thr = μ + 2.2σ`), lock-free 64-bit `atomicMax` Top-1 guarantee in slot `0`, `K_max=4096` clamp, and 2-tier `< 256` underflow fallbacks (`μ + 1.5σ`, then `μ + 0.75σ`) (`100%` bit-exact greedy Top-1 on `Miku-12B`, `-1.72 ms/tok`).
 - **GPU-Resident 1920s Ship-Steering PID Controller (`BEL_H264_TARGET_TOKS`):** 100% CUDA-graph-native `%globaltimer` (ns) closed-loop frame-pacer in `h264-bitnest.cu` with conditional-integration anti-windup and hard `vbr_thr ∈ [0.65, 0.88]` quality rail (`TARGET=45.0 → 45.76 tok/s`).
+- **Shared Target/Draft Compute Buffers (PR `#34202` port, default ON):** Wired `ggml_backend_sched_new_child` onto Betelgeuse's ref-counted `ggml_gallocr_new_shared` + generation tracking (`ggml-backend.cpp`, `llama-context.cpp`). Live `Qwen4-35B + DFlash2` (`-c 32768`): frees **`-215 MiB` VRAM** (`10,357 → 10,142 MiB`) with 100% bit-exact greedy parity — reinvested straight into `MOE_CACHE=1792` (`10.75 GiB` VRAM, `1.53 GiB` free headroom).
 - **VRAM Diet:** `BEL_GRAPH_RESERVE_MAX_OUTPUTS=16` reclaims `~1.2–1.6 GiB` VRAM for `--moe-cache-mib`; deduplicated KV Hadamard matrices; `BEL_GLIMMER` guard.
 - **Models & Runtimes:** Ported `OpenSenseNova/SenseNova-Decision` runtime & localization heads + upstream `llama.cpp` PR `#32766` (Dory 2.0 + rectangular GDN).
 
 ---
 
-## 4. The 29-Idea "Monkey-Typewriter" & History-Assimilated Kill-Test Scorecard
+## 4. The 49-Idea "Monkey-Typewriter" & Deranged-Engineering Kill-Test Scorecard
 
 Every idea was tested against real model weights (`Miku-12B` / `Qwen3-0.6B`) and real activations — **no hand-waving, brutal kills**.
 
@@ -107,6 +108,15 @@ Every idea was tested against real model weights (`Miku-12B` / `Qwen3-0.6B`) and
 | 27 | **Antikythera Epicyclic FFT KV** (Pre-RoPE vs Post-RoPE Layer 12) | Real low-freq energy (`top-3 = 26.0%` = `10×` white noise; `top-16 = 56.7%`), but too broad to beat MTI `Q4_0` | **MIXED / SHELVED** |
 | 28 | **DNA Polymerase 3'→5' Exonuclease Proofreading** (Live `Miku-12B` Turbo) | 2-plane typos (`"Mikun-san,."`, `",,"`) fire with **high** confidence (`p1=0.62`, `margin=1.21`), indistinguishable from normal RP tokens (`p1=0.22–0.42`) | **HONEST KILL** |
 | 29 | **Color TV YUV 4:2:0 KV Heads & SiLU-Gated `ffn_up` Skipping** | YUV 50% `Q8_0` / 50% `Q2_0` `PPL 9,109`; SiLU-up skip (`40%–60%`) `PPL 31.5 → 103.6` (missing Lazy Shift bias `W·m`) | **KILLED** |
+| 30 | **Scientology "Going Clear" Outlier-Audited `INT4`/`INT2` Activations** | Strip top-8 outlier "engrams" (32 B) to FP32 before act quant: `INT4` **`4.4×` lower KL** (`0.159 → 0.036`, `100%` Top-5); `INT2` **`423×` PPL rescue** (`331,816 → 784.7`) — zero-rotation `W4A4`! | **BREAKTHROUGH (Lab)** |
+| 31 | **Plato's Cave Post-MTI 1-Bit KV Shadow SimHash (`16 B/tok`)** | `sign(q) · sign(K - K_bar)` (4× `__popc`): `10%` KV keeps **`85.7%`** mass; `20%` keeps **`90.56%`** (`94.5%` of Oracle!) | **REAL HIT (Lab)** |
+| 32 | **Chess Gambit Layer-Curved VBR (`Opening / Queen / Rook`)** | Endgame Rooks (`L21..27`) are **`21×` worse KL** than Middlegame Queens (`L10..16`); wired opt-in `BEL_H264_CHESS_CURVE=1|2` (`+3%–11%` over flat VBR) | **SHIPPED (`h264-bitnest.cu`)** |
+| 33 | **Smart_Calendar1874 Mini M&Ms Tube (`Cylinder-Preserving Q2_0`)** | Extract 2–8 outlier "cylinders"/head unharmed in FP16 + `Q2_0+MTI` rest: **`PPL 21,958 → 218.4 (2 cyl, 100×) → 50.87 (8 cyl, 432× rescue!)`** | **MASSIVE HIT (Lab)** |
+| 34 | **Roblox "Stud-Grid Snapping" (`4.00 bpw`, ZERO Per-Block Scales!)** | Single fixed step `3σ/7` per layer after MTI: **`PPL 39.23` vs `34.99` F32**, `97.5%` Top-5, `KL=0.191` (0 scale bytes/dequant!) | **SLEEPER HIT (Lab)** |
+| 35 | **Netanyahu "Iron Dome" Hot-Block `lm_head` Prefix Cascade** | Scan `12/32` hottest `||h_b||²` blocks (`38.3%` bytes, 0 extra VRAM) → `K=2048`: **`100.0%` Top-1, `97.1%` Top-10** *(trails our 1-bit Sieve's `12.5%` bytes / `99.4%` Top-10)* | **HIT (Zero-Extra-VRAM)** |
+| 36 | **Hazbin Hotel Temporal Redemption / Drunk Reflux / Backrooms Noclip** | Temporal error-feedback cuts 60%-sparse SwiGLU KL **`-30%`** (`100%` Top-5); Reflux `β=-0.10` `PPL 33.66`; Noclip 4 middle rooms (`-14.3%` model) `PPL 34.66` | **HITS / CURIOS (Lab)** |
+| 37 | **Changed Latex KV Merge / DELTARUNE TP Grazing / Homestuck Stack** | Changed `cos>0.92` merge `Attn-Out cos = 1.00000`; `55.6%` of 2b draft misses graze Top-5; LIFO Stack (`90.3%`) crushes FIFO Queue (`57.3%`) | **VALIDATED (Lab)** |
+| 38 | **Wave 7–8 Kills (Kenny / Evil Levy / FNF / SCP-914 & 055 / Game of Life / Chris Chan / Kirkification / DeviantArt)** | Evil Levy `AUROC 0.475`; FNF `Q2` `PPL 14,079`; SCP-055 `29%` Top-1 @ 10-ch; GoL `-0.7%`; NeoX High-Freq drop `PPL 31,716` vs Low-Freq `2,183` vs Kirkification `164`; OC head `cos=0.151` | **KILLED** |
 
 ### Unifying Physical Law Discovered
 > **Pretrained LLM static weight space is near-maximum-entropy isotropic Gaussian noise** — every static weight-compression geometry (Haar wavelets, fractal atlases, quaternions, 2D sign context coding, procedural shaders, low-rank `lm_head` SVD) hits the Shannon/Johnson-Lindenstrauss white-noise wall.
