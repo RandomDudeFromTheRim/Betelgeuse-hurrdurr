@@ -13,3 +13,6 @@ bool ggml_cuda_lmhead_sieve_mul_mat(ggml_backend_cuda_context & ctx,
 // Returns true if dynamic per-token grammar allow-list mode would intercept this op
 // (used to avoid capturing a stale grammar mask into a static CUDA Graph).
 bool ggml_cuda_lmhead_sieve_needs_graph_bypass(const ggml_tensor * op);
+
+// Release any cached 1-bit index entries whose weight pointer falls in [base, base + size).
+void ggml_cuda_lmhead_sieve_evict_range(int device, const void * base, size_t size);

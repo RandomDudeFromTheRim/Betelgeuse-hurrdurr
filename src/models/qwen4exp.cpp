@@ -1360,25 +1360,39 @@ struct qwen4_pinned_i64_buf {
 static void qwen4_host_layer_ops_cuda(ggml_tensor * dst, void * stream_ptr, void * userdata) {
     auto * store = static_cast<qsa_host::store *>(userdata);
     const auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    // Per-thread pinned k_idxs cache shared strictly between case 0 (load_layer) and
+    // default (writeback_layer_rows) for the SAME layer within one graph step -> cuts per-layer
+    // D2H cudaStreamSynchronize stalls in half with zero cross-batch staleness!
+    thread_local qwen4_pinned_i64_buf pin;
+    thread_local int32_t      pin_layer = -1;
+    thread_local const void * pin_ptr   = nullptr;
+    thread_local size_t       pin_n     = 0;
+
     switch (qwen4_host_op_param(dst, 2)) {
         case 0: {
             const auto * idx = dst->src[0];
+            const int32_t layer = qwen4_host_op_param(dst, 0);
+            const size_t n = (size_t) std::max<int64_t>(1, idx->ne[0]);
             int64_t first = 0;
+            pin_layer = -1;
             if (idx->buffer && ggml_backend_buffer_is_host(idx->buffer)) {
                 first = static_cast<const int64_t *>(idx->data)[0];
             } else {
-                thread_local qwen4_pinned_i64_buf pin;
-                int64_t * h = pin.ensure(1);
+                // Copy all n (typically <=512 -> <=4 KB, same 1 PCIe packet as 8 B) so writeback reuses it sync-free!
+                int64_t * h = pin.ensure(n);
                 if (h != nullptr) {
-                    GGML_ASSERT(cudaMemcpyAsync(h, idx->data, sizeof(int64_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess);
+                    GGML_ASSERT(cudaMemcpyAsync(h, idx->data, n * sizeof(int64_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess);
                     GGML_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
                     first = h[0];
+                    pin_layer = layer;
+                    pin_ptr   = idx->data;
+                    pin_n     = n;
                 } else {
                     GGML_ASSERT(cudaMemcpyAsync(&first, idx->data, sizeof(first), cudaMemcpyDeviceToHost, stream) == cudaSuccess);
                     GGML_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
                 }
             }
-            store->load_layer((uint32_t) qwen4_host_op_param(dst, 0), (uint32_t) first, stream);
+            store->load_layer((uint32_t) layer, (uint32_t) first, stream);
             break;
         }
         case 1: {
@@ -1410,18 +1424,22 @@ static void qwen4_host_layer_ops_cuda(ggml_tensor * dst, void * stream_ptr, void
         }
         default: {
             const auto * idx = dst->src[1];
+            const int32_t layer = qwen4_host_op_param(dst, 0);
             const size_t n = (size_t) idx->ne[0];
             if (idx->buffer && ggml_backend_buffer_is_host(idx->buffer)) {
-                store->writeback_layer_rows((uint32_t) qwen4_host_op_param(dst, 0),
+                store->writeback_layer_rows((uint32_t) layer,
                         static_cast<const int64_t *>(idx->data), (uint32_t) n, stream);
+            } else if (pin_layer == layer && pin_ptr == idx->data && pin_n == n && pin.ptr != nullptr) {
+                pin_layer = -1; // consume once so next batch never sees stale indices
+                store->writeback_layer_rows((uint32_t) layer, pin.ptr, (uint32_t) n, stream);
             } else {
-                thread_local qwen4_pinned_i64_buf pin;
+                pin_layer = -1;
                 int64_t * h = pin.ensure(n);
                 if (h != nullptr) {
                     GGML_ASSERT(cudaMemcpyAsync(h, idx->data, n * sizeof(int64_t),
                             cudaMemcpyDeviceToHost, stream) == cudaSuccess);
                     GGML_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
-                    store->writeback_layer_rows((uint32_t) qwen4_host_op_param(dst, 0), h,
+                    store->writeback_layer_rows((uint32_t) layer, h,
                             (uint32_t) n, stream);
                 } else {
                     thread_local std::vector<int64_t> cells;
@@ -1429,7 +1447,7 @@ static void qwen4_host_layer_ops_cuda(ggml_tensor * dst, void * stream_ptr, void
                     GGML_ASSERT(cudaMemcpyAsync(cells.data(), idx->data, n * sizeof(int64_t),
                             cudaMemcpyDeviceToHost, stream) == cudaSuccess);
                     GGML_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
-                    store->writeback_layer_rows((uint32_t) qwen4_host_op_param(dst, 0), cells.data(),
+                    store->writeback_layer_rows((uint32_t) layer, cells.data(),
                             (uint32_t) n, stream);
                 }
             }

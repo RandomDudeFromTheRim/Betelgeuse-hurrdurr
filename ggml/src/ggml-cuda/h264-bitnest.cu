@@ -948,9 +948,9 @@ struct BitNestEntry {
     int        y_B   = 0;
     int        max_B = 0;
 
-    ~BitNestEntry() {
-        if (device >= 0) cudaSetDevice(device);
-        if (d_Y) cudaFree(d_Y);
+    void release() {
+        if (device >= 0 && d_Y) cudaSetDevice(device);
+        if (d_Y) { cudaFree(d_Y); d_Y = nullptr; }
     }
 };
 
@@ -982,11 +982,11 @@ struct SubblockQ {
     // Cached GS coeffs for all tokens added during the latest prefill [count x (max_B + 1)]
     float * d_gs_coeffs_batch = nullptr;
 
-    ~SubblockQ() {
-        if (device >= 0) cudaSetDevice(device);
-        if (d_Q) cudaFree(d_Q);
-        if (d_cur_B) cudaFree(d_cur_B);
-        if (d_gs_coeffs_batch) cudaFree(d_gs_coeffs_batch);
+    void release() {
+        if (device >= 0 && (d_Q || d_cur_B || d_gs_coeffs_batch)) cudaSetDevice(device);
+        if (d_Q)               { cudaFree(d_Q);               d_Q               = nullptr; }
+        if (d_cur_B)           { cudaFree(d_cur_B);           d_cur_B           = nullptr; }
+        if (d_gs_coeffs_batch) { cudaFree(d_gs_coeffs_batch); d_gs_coeffs_batch = nullptr; }
     }
 };
 
@@ -1062,20 +1062,23 @@ struct H264Scratch {
         return true;
     }
 
-    ~H264Scratch() {
+    void release() {
         if (device >= 0) cudaSetDevice(device);
-        if (d_repack_or_f16) cudaFree(d_repack_or_f16);
-        if (d_alpha)         cudaFree(d_alpha);
-        if (d_gs_v)          cudaFree(d_gs_v);
-        if (d_norm_sq)       cudaFree(d_norm_sq);
-        if (d_r_f16)         cudaFree(d_r_f16);
-        if (d_vbr_coeffs)    cudaFree(d_vbr_coeffs);
-        if (d_vbr_yg)        cudaFree(d_vbr_yg);
-        if (d_vbr_yu)        cudaFree(d_vbr_yu);
-        if (d_xp)            cudaFree(d_xp);
-        if (d_xsc)           cudaFree(d_xsc);
-        if (d_xsum)          cudaFree(d_xsum);
-        if (d_pid)           cudaFree(d_pid);
+        if (d_repack_or_f16) { cudaFree(d_repack_or_f16); d_repack_or_f16 = nullptr; }
+        if (d_alpha)         { cudaFree(d_alpha);         d_alpha         = nullptr; }
+        if (d_gs_v)          { cudaFree(d_gs_v);          d_gs_v          = nullptr; }
+        if (d_norm_sq)       { cudaFree(d_norm_sq);       d_norm_sq       = nullptr; }
+        if (d_r_f16)         { cudaFree(d_r_f16);         d_r_f16         = nullptr; }
+        if (d_vbr_coeffs)    { cudaFree(d_vbr_coeffs);    d_vbr_coeffs    = nullptr; }
+        if (d_vbr_yg)        { cudaFree(d_vbr_yg);        d_vbr_yg        = nullptr; }
+        if (d_vbr_yu)        { cudaFree(d_vbr_yu);        d_vbr_yu        = nullptr; }
+        if (d_xp)            { cudaFree(d_xp);            d_xp            = nullptr; }
+        if (d_xsc)           { cudaFree(d_xsc);           d_xsc           = nullptr; }
+        if (d_xsum)          { cudaFree(d_xsum);          d_xsum          = nullptr; }
+        if (d_pid)           { cudaFree(d_pid);           d_pid           = nullptr; }
+        fp16_cap_bytes = 0;
+        max_K = max_M = max_B = 0;
+        device = -1;
     }
 };
 
@@ -1091,6 +1094,7 @@ struct EntryKeyHash {
 };
 
 static std::mutex g_bn_mutex;
+static std::atomic<bool> g_bn_has_entries{false};
 static std::unordered_map<EntryKey, std::unique_ptr<BitNestEntry>, EntryKeyHash> g_bn_entries;
 static std::unordered_map<SubblockKey, std::unique_ptr<SubblockQ>, SubblockKeyHash> g_bn_subblocks;
 static H264Scratch g_bn_scratch;
@@ -1222,6 +1226,7 @@ static BitNestEntry * get_or_build_bitnest(
 
     auto * ptr = e.get();
     g_bn_entries.emplace(key, std::move(e));
+    g_bn_has_entries.store(true, std::memory_order_release);
     return ptr;
 }
 
@@ -1520,4 +1525,50 @@ bool ggml_cuda_h264_bitnest_fused_glu(
                 g_bn_scratch.d_vbr_coeffs, eg->d_Y, eu->d_Y, eg->M, eg->max_B, ref_thr_sq, d_pid_ptr);
     }
     return true;
+}
+
+void ggml_cuda_h264_bitnest_evict_range(int device, const void * base, size_t size) {
+    if (!g_bn_has_entries.load(std::memory_order_acquire) || !base || size == 0) {
+        return;
+    }
+    const uintptr_t lo = (uintptr_t) base;
+    const uintptr_t hi = lo + size;
+    std::lock_guard<std::mutex> lock(g_bn_mutex);
+    bool removed_any = false;
+    bool dev_has_remaining = false;
+    for (auto it = g_bn_entries.begin(); it != g_bn_entries.end(); ) {
+        const uintptr_t p = (uintptr_t) it->first.data;
+        if (it->first.device == device && p >= lo && p < hi) {
+            if (it->second) {
+                const size_t yb = (size_t) it->second->max_B * (size_t) it->second->M * sizeof(half);
+                if (g_bn_total_y_bytes >= yb) g_bn_total_y_bytes -= yb;
+                it->second->release();
+            }
+            it = g_bn_entries.erase(it);
+            removed_any = true;
+        } else {
+            if (it->first.device == device) dev_has_remaining = true;
+            ++it;
+        }
+    }
+    if (removed_any && !dev_has_remaining) {
+        for (auto it = g_bn_subblocks.begin(); it != g_bn_subblocks.end(); ) {
+            if (it->first.device == device) {
+                if (it->second) {
+                    const size_t qb = (size_t) it->second->max_B * (size_t) it->second->K * sizeof(half);
+                    if (g_bn_total_q_bytes >= qb) g_bn_total_q_bytes -= qb;
+                    it->second->release();
+                }
+                it = g_bn_subblocks.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (g_bn_scratch.device == device) {
+            g_bn_scratch.release();
+        }
+    }
+    if (g_bn_entries.empty()) {
+        g_bn_has_entries.store(false, std::memory_order_release);
+    }
 }

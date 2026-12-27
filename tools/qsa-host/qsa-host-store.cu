@@ -445,6 +445,15 @@ struct events {
     cudaEvent_t ready = nullptr;
     cudaEvent_t done = nullptr;
     cudaEvent_t stage_done[2] = {nullptr, nullptr};
+    bool stage_armed[2] = {false, false};
+    void drain_stage() {
+        for (int b = 0; b < 2; ++b) {
+            if (stage_armed[b]) {
+                cu(cudaEventSynchronize(stage_done[b]));
+                stage_armed[b] = false;
+            }
+        }
+    }
     void allocate() {
         cu(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         cu(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
@@ -1354,6 +1363,7 @@ struct store::impl {
         cu(cudaSetDevice(device));
         if (failed) throw std::runtime_error("QSA host store failed");
         if (live) throw std::logic_error("QSA host tile still leased");
+        sync.drain_stage();
         if (!resident_flushing && resident_flush_hook && resident_dirty()) resident_flush_hook();
         if (pending) {
             const auto start = std::chrono::steady_clock::now();
@@ -1655,11 +1665,10 @@ uint32_t store::load_layer(uint32_t layer, uint32_t first_cell, cudaStream_t con
         const uint32_t chunk_rows = (uint32_t) std::max<size_t>(p.cfg.block_rows,
                 (half_bytes / p.cfg.row_bytes / p.cfg.block_rows) * p.cfg.block_rows);
         int buf = 0;
-        bool armed[2] = {false, false};
         for (uint32_t base = from_cell; base < to_cell; base += chunk_rows) {
-            if (armed[buf]) {
+            if (p.sync.stage_armed[buf]) {
                 cu(cudaEventSynchronize(p.sync.stage_done[buf]));
-                armed[buf] = false;
+                p.sync.stage_armed[buf] = false;
             }
             const uint32_t rows = std::min(chunk_rows, to_cell - base);
             unsigned char * stage_ptr = static_cast<unsigned char *>(p.stage.p) + (can_pingpong ? size_t(buf) * half_bytes : 0);
@@ -1674,15 +1683,13 @@ uint32_t store::load_layer(uint32_t layer, uint32_t first_cell, cudaStream_t con
             cu(cudaMemcpyAsync(dev + size_t(base) * p.cfg.row_bytes, stage_ptr,
                     size_t(rows) * p.cfg.row_bytes, cudaMemcpyHostToDevice, p.sync.stream));
             cu(cudaEventRecord(p.sync.stage_done[buf], p.sync.stream));
-            armed[buf] = true;
+            p.sync.stage_armed[buf] = true;
             p.metrics.h2d_bytes += size_t(rows) * p.cfg.row_bytes;
             p.metrics.h2d_gather_row_bytes += size_t(rows) * p.cfg.row_bytes;
             if (can_pingpong) buf ^= 1;
         }
-        // Drain only the final in-flight buffer(s) so p.stage.p is safe for subsequent host ops.
-        for (int b = 0; b < 2; ++b) {
-            if (armed[b]) cu(cudaEventSynchronize(p.sync.stage_done[b]));
-        }
+        // Leave the final in-flight buffer(s) armed on p.sync.stream so the last PCIe H2D overlaps
+        // GPU/CPU work; consumer stream syncs via p.sync.ready, and any host reuse calls drain_stage()!
     };
     if (p.resident_active) {
         p.resident_flushing = true;
@@ -1809,6 +1816,7 @@ void store::writeback_layer_rows(uint32_t layer, const int64_t * cells, uint32_t
     if (!p.layer_bufs_ready || !cells) {
         throw std::invalid_argument("invalid QSA layer writeback");
     }
+    p.sync.drain_stage();
     cu(cudaEventRecord(p.sync.done, stream));
     p.pending = true;
     cu(cudaStreamWaitEvent(p.sync.stream, p.sync.done, 0));

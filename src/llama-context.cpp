@@ -2198,11 +2198,16 @@ void llama_context::sched_reserve() {
     const uint32_t n_seqs = cparams.n_seq_max;
     uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
 
-    // Optional graph_reserve VRAM diet: cap reserved prefill ubatch and/or output logits rows
-    // so worst-case compute buffers don't lock ~500-1600 MiB of VRAM away from --moe-cache-mib.
+    // Automatic graph_reserve VRAM diet: cap worst-case prefill logits rows so single-user
+    // decode doesn't lock ~500-1600 MiB of VRAM away from --moe-cache-mib.
     // (ggml_backend_sched dynamically reallocates if a later batch ever exceeds the reserve.)
-    const int reserve_ubatch_cap  = bel_env_int("BEL_GRAPH_RESERVE_UBATCH", 0);
-    const int reserve_outputs_cap = bel_env_int("BEL_GRAPH_RESERVE_MAX_OUTPUTS", 0);
+    // Override with BEL_GRAPH_RESERVE_MAX_OUTPUTS=<N> (or <=0 to disable auto-capping).
+    const int reserve_ubatch_cap = bel_env_int("BEL_GRAPH_RESERVE_UBATCH", 0);
+    const char * env_ro = std::getenv("BEL_GRAPH_RESERVE_MAX_OUTPUTS");
+    const bool reserve_outputs_auto = (!env_ro || !*env_ro);
+    const int reserve_outputs_cap = reserve_outputs_auto
+            ? (int) std::max<uint32_t>(n_seqs * 16u, 16u)
+            : std::atoi(env_ro);
     if (reserve_ubatch_cap > 0 && !cparams.training && (uint32_t) reserve_ubatch_cap < n_tokens) {
         n_tokens = std::max<uint32_t>(n_seqs, (uint32_t) reserve_ubatch_cap);
         LLAMA_LOG_INFO("%s: BEL_GRAPH_RESERVE_UBATCH capping graph_reserve n_tokens -> %u (n_ubatch = %u)\n",
@@ -2253,10 +2258,12 @@ void llama_context::sched_reserve() {
 
     uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
     if (reserve_outputs_cap > 0 && !cparams.embeddings && !cparams.training && (uint32_t) reserve_outputs_cap < n_outputs_pp) {
+        const uint32_t orig_out = n_outputs_pp;
         n_outputs_pp = std::max<uint32_t>(n_seqs, (uint32_t) reserve_outputs_cap);
-        LLAMA_LOG_INFO("%s: BEL_GRAPH_RESERVE_MAX_OUTPUTS capping graph_reserve n_outputs_pp -> %u (reclaims ~%.1f MiB logits scratch)\n",
-                __func__, n_outputs_pp,
-                (double) (std::min(n_tokens, cparams.n_outputs_max) - n_outputs_pp) * (double) model.vocab.n_tokens() * sizeof(float) / (1024.0 * 1024.0));
+        LLAMA_LOG_INFO("%s: %s capping graph_reserve n_outputs_pp %u -> %u (reclaims ~%.1f MiB logits scratch)\n",
+                __func__, reserve_outputs_auto ? "auto-diet" : "BEL_GRAPH_RESERVE_MAX_OUTPUTS",
+                orig_out, n_outputs_pp,
+                (double) (orig_out - n_outputs_pp) * (double) model.vocab.n_tokens() * sizeof(float) / (1024.0 * 1024.0));
     }
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
@@ -4501,9 +4508,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
         (                                                                         backend_token_count) * sizeof(llama_token);
 
-    // alloc only when more than the current capacity is required
-    // TODO: also consider shrinking the buffer
-    if (!buf_output || prev_size < new_size) {
+    // alloc when more capacity is required, OR shrink when pinned output buffer was spiked (>32 MiB)
+    // by an earlier multi-output batch and steady-state demand is >= 4x smaller.
+    const bool should_shrink = buf_output && prev_size > (32u * 1024u * 1024u) && prev_size >= new_size * 4u;
+    if (!buf_output || prev_size < new_size || should_shrink) {
         if (buf_output) {
 #ifndef NDEBUG
             // This doesn't happen often, but may be annoying in some cases (like the HellaSwag benchmark)

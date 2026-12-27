@@ -38,3 +38,6 @@ bool ggml_cuda_h264_bitnest_owns_tensor(const ggml_tensor * src0);
 
 // Runtime mode switch for 100% lossless self-speculative decoding (0 = normal env mode, 1 = force draft 2-pl, 2 = force verify 4-pl + refresh)
 void ggml_cuda_h264_set_spec_mode(int mode);
+
+// Release any cached H.264 BitNest entries whose weight pointer falls in [base, base + size).
+void ggml_cuda_h264_bitnest_evict_range(int device, const void * base, size_t size);

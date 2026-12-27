@@ -493,6 +493,20 @@ typedef pthread_mutex_t    ggml_mutex_t;
 
 #endif
 
+// L1-resident single-token (B=1) quantized activation cache owned per threadpool
+// (zero process globals, 100% multi-context thread-safe; shared across Q/K/V and gate/up).
+#define GGML_CPU_Q8_CACHE_MAX_BYTES 32768
+
+struct ggml_cpu_q8_cache {
+    const void *               src1_data;
+    const struct ggml_tensor * producer_node;
+    size_t                     src1_bytes;
+    enum ggml_type             vec_dot_type;
+    int64_t                    ne10;
+    bool                       valid;
+    _Alignas(64) uint8_t       buf[GGML_CPU_Q8_CACHE_MAX_BYTES];
+};
+
 // Threadpool def
 struct ggml_threadpool {
     ggml_mutex_t mutex;       // mutex for cond.var
@@ -518,6 +532,8 @@ struct ggml_threadpool {
     uint32_t     poll;        // Polling level (0 - no polling)
 
     enum ggml_status ec;
+
+    struct ggml_cpu_q8_cache q8_cache;
 };
 
 // Per-thread state
@@ -1345,31 +1361,19 @@ static void ggml_compute_forward_mul_mat_scale(
     }
 }
 
-static bool ggml_cpu_macro_fuse_enabled = false; // opt-in (BEL_CPU_MACRO_FUSE=1); global 32KB cache assumes single CPU context
+static bool ggml_cpu_macro_fuse_enabled = true; // default ON (per-threadpool q8_cache is multi-context safe; set BEL_CPU_MACRO_FUSE=0 to disable)
 
-// L1-resident single-token (B=1) quantized activation cache shared across sibling
-// projections (e.g. Q, K, V, gate, up) within one graph execution.
-#define GGML_CPU_Q8_CACHE_MAX_BYTES 32768
-
-struct ggml_cpu_q8_cache {
-    struct ggml_threadpool * tp;
-    const void *             src1_data;
-    size_t                   src1_bytes;
-    enum ggml_type           vec_dot_type;
-    int64_t                  ne10;
-    bool                     valid;
-    _Alignas(64) uint8_t      buf[GGML_CPU_Q8_CACHE_MAX_BYTES];
-};
-
-static struct ggml_cpu_q8_cache g_cpu_q8_cache = { 0 };
-
-static inline void ggml_cpu_q8_cache_invalidate_node(const struct ggml_tensor * t) {
-    if (!g_cpu_q8_cache.valid || t == NULL) {
+static inline void ggml_cpu_q8_cache_invalidate_node(struct ggml_threadpool * tp, const struct ggml_tensor * t) {
+    if (tp == NULL || !tp->q8_cache.valid || t == NULL) {
+        return;
+    }
+    if (t == tp->q8_cache.producer_node) {
+        tp->q8_cache.producer_node = NULL;
         return;
     }
     if (t->op == GGML_OP_CUSTOM || t->op == GGML_OP_CPY || t->op == GGML_OP_SET ||
         t->op == GGML_OP_ACC || t->op == GGML_OP_SET_ROWS) {
-        g_cpu_q8_cache.valid = false;
+        tp->q8_cache.valid = false;
         return;
     }
     if (t->data == NULL) {
@@ -1377,27 +1381,31 @@ static inline void ggml_cpu_q8_cache_invalidate_node(const struct ggml_tensor * 
     }
     const uintptr_t out_lo = (uintptr_t) t->data;
     const uintptr_t out_hi = out_lo + ggml_nbytes(t);
-    const uintptr_t c_lo   = (uintptr_t) g_cpu_q8_cache.src1_data;
-    const uintptr_t c_hi   = c_lo + g_cpu_q8_cache.src1_bytes;
+    const uintptr_t c_lo   = (uintptr_t) tp->q8_cache.src1_data;
+    const uintptr_t c_hi   = c_lo + tp->q8_cache.src1_bytes;
     if (out_lo < c_hi && c_lo < out_hi) {
-        g_cpu_q8_cache.valid = false;
+        tp->q8_cache.valid = false;
     }
 }
 
-// Ensures src1 (contiguous F32, B=1) is quantized into g_cpu_q8_cache.buf as vec_dot_type.
+// Ensures src1 (contiguous F32, B=1) is quantized into tp->q8_cache.buf as vec_dot_type.
 // On cache HIT, skips BOTH quantization and the internal threadpool barrier!
 static inline const void * ggml_cpu_q8_cache_get_or_quantize(
         const struct ggml_compute_params * params,
         const struct ggml_tensor * src1,
         enum ggml_type vec_dot_type,
         ggml_from_float_t from_float) {
+    struct ggml_threadpool * tp = params->threadpool;
+    if (tp == NULL) {
+        return NULL;
+    }
+    struct ggml_cpu_q8_cache * c = &tp->q8_cache;
     const int64_t ne10 = src1->ne[0];
-    if (g_cpu_q8_cache.valid &&
-        g_cpu_q8_cache.tp           == params->threadpool &&
-        g_cpu_q8_cache.src1_data    == src1->data &&
-        g_cpu_q8_cache.vec_dot_type == vec_dot_type &&
-        g_cpu_q8_cache.ne10         == ne10) {
-        return g_cpu_q8_cache.buf;
+    if (c->valid &&
+        c->src1_data    == src1->data &&
+        c->vec_dot_type == vec_dot_type &&
+        c->ne10         == ne10) {
+        return c->buf;
     }
 
     const int     ith = params->ith;
@@ -1409,23 +1417,23 @@ static inline const void * ggml_cpu_q8_cache_get_or_quantize(
     const int64_t b1  = ((ith + 1) * nb) / nth;
     if (b1 > b0) {
         from_float((const float *) src1->data + b0 * bs,
-                   (void *) (g_cpu_q8_cache.buf + (size_t) b0 * ts),
+                   (void *) (c->buf + (size_t) b0 * ts),
                    (b1 - b0) * bs);
     }
-    if (nth > 1 && params->threadpool != NULL) {
-        ggml_barrier(params->threadpool);
+    if (nth > 1) {
+        ggml_barrier(tp);
     }
     // Publish metadata ONLY AFTER the barrier so no late-arriving thread can observe
     // valid==true and skip the barrier above (end-of-node barrier makes it visible to next op).
     if (ith == 0) {
-        g_cpu_q8_cache.tp           = params->threadpool;
-        g_cpu_q8_cache.src1_data    = src1->data;
-        g_cpu_q8_cache.src1_bytes   = (size_t) ne10 * sizeof(float);
-        g_cpu_q8_cache.vec_dot_type = vec_dot_type;
-        g_cpu_q8_cache.ne10         = ne10;
-        g_cpu_q8_cache.valid        = true;
+        c->src1_data     = src1->data;
+        c->producer_node = NULL;
+        c->src1_bytes    = (size_t) ne10 * sizeof(float);
+        c->vec_dot_type  = vec_dot_type;
+        c->ne10          = ne10;
+        c->valid         = true;
     }
-    return g_cpu_q8_cache.buf;
+    return c->buf;
 }
 
 
@@ -1460,6 +1468,7 @@ void ggml_compute_forward_mul_mat(
         const size_t            rsz  = ggml_row_size(vt, src1->ne[0]);
         const int64_t           vbs  = ggml_blck_size(vt);
         if (vdot != NULL && src1->type != vt && qfn != NULL &&
+            params->threadpool != NULL &&
             (src1->ne[0] % vbs) == 0 && rsz <= GGML_CPU_Q8_CACHE_MAX_BYTES) {
             const void * x_q = ggml_cpu_q8_cache_get_or_quantize(params, src1, vt, qfn);
             const int     ith = params->ith;
@@ -3398,7 +3407,7 @@ static void ggml_compute_forward_mul_mat_swiglu_fused(
 
     const size_t row_sz = ggml_row_size(vec_dot_type, ne00);
     const void * x_q    = NULL;
-    if (row_sz <= GGML_CPU_Q8_CACHE_MAX_BYTES) {
+    if (params->threadpool != NULL && row_sz <= GGML_CPU_Q8_CACHE_MAX_BYTES) {
         x_q = ggml_cpu_q8_cache_get_or_quantize(params, src1, vec_dot_type, from_float);
     } else {
         const int64_t bs = ggml_blck_size(vec_dot_type);
@@ -3465,7 +3474,7 @@ static void ggml_compute_forward_mul_mat_id_swiglu_stock(
 
     const size_t row_sz = ggml_row_size(vec_dot_type, ne00);
     const void * x_q    = NULL;
-    if (row_sz <= GGML_CPU_Q8_CACHE_MAX_BYTES) {
+    if (params->threadpool != NULL && row_sz <= GGML_CPU_Q8_CACHE_MAX_BYTES) {
         x_q = ggml_cpu_q8_cache_get_or_quantize(params, src1, vec_dot_type, from_float);
     } else {
         const int64_t bs = ggml_blck_size(vec_dot_type);
@@ -3549,6 +3558,31 @@ static int ggml_cpu_try_fuse_ops(
                     w->ne[0] == add_node->ne[0] && w->nb[0] == sizeof(float)) {
 
                     ggml_compute_forward_add_rms_norm_mul_fused(params, add_node, rms_node, mul_node);
+                    // Fused RMS_NORM/MUL -> Q8_K/Q8_0 pre-quantization in thread 0's hot L1 cache
+                    // when the immediate next op consumes mul_node (B=1): eliminates 1 quant pass + 1 barrier!
+                    if (params->ith == 0 && params->threadpool != NULL && node_n + 3 < cgraph->n_nodes &&
+                        mul_node->ne[1] == 1 && mul_node->ne[2] == 1 && mul_node->ne[3] == 1 &&
+                        ggml_is_contiguous(mul_node)) {
+                        const struct ggml_tensor * nxt = cgraph->nodes[node_n + 3];
+                        if ((nxt->op == GGML_OP_MUL_MAT || nxt->op == GGML_OP_MUL_MAT_ID) &&
+                            nxt->src[0] != NULL && nxt->src[1] == mul_node) {
+                            const enum ggml_type vt = type_traits_cpu[nxt->src[0]->type].vec_dot_type;
+                            const ggml_from_float_t qfn = type_traits_cpu[vt].from_float;
+                            const int64_t bs = ggml_blck_size(vt);
+                            const size_t rsz = ggml_row_size(vt, mul_node->ne[0]);
+                            if (qfn != NULL && vt != GGML_TYPE_F32 && (mul_node->ne[0] % bs) == 0 &&
+                                rsz <= GGML_CPU_Q8_CACHE_MAX_BYTES) {
+                                struct ggml_cpu_q8_cache * c = &params->threadpool->q8_cache;
+                                qfn((const float *) mul_node->data, c->buf, mul_node->ne[0]);
+                                c->src1_data     = mul_node->data;
+                                c->producer_node = mul_node;
+                                c->src1_bytes    = (size_t) mul_node->ne[0] * sizeof(float);
+                                c->vec_dot_type  = vt;
+                                c->ne10          = mul_node->ne[0];
+                                c->valid         = true;
+                            }
+                        }
+                    }
                     return 2;
                 }
             }
@@ -3704,14 +3738,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         if (n_fused > 0) {
             if (state->ith == 0) {
                 for (int fi = 0; fi <= n_fused; ++fi) {
-                    ggml_cpu_q8_cache_invalidate_node(cgraph->nodes[node_n + fi]);
+                    ggml_cpu_q8_cache_invalidate_node(tp, cgraph->nodes[node_n + fi]);
                 }
             }
             node_n += n_fused;
         } else {
             ggml_compute_forward(&params, node);
             if (state->ith == 0) {
-                ggml_cpu_q8_cache_invalidate_node(node);
+                ggml_cpu_q8_cache_invalidate_node(tp, node);
             }
         }
 
@@ -3727,7 +3761,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     }
 
     if (state->ith == 0) {
-        g_cpu_q8_cache.valid = false;
+        tp->q8_cache.valid = false;
+        tp->q8_cache.producer_node = NULL;
     }
 
 #ifdef GGML_USE_OPENMP
@@ -3905,6 +3940,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->poll             = tpp->poll;
         threadpool->prio             = tpp->prio;
         threadpool->ec               = GGML_STATUS_SUCCESS;
+        memset(&threadpool->q8_cache, 0, sizeof(threadpool->q8_cache));
     }
 
     // Allocate and init workers state
@@ -4509,7 +4545,9 @@ void ggml_cpu_init(void) {
         }
         {
             const char * env = getenv("BEL_CPU_MACRO_FUSE");
-            ggml_cpu_macro_fuse_enabled = (env != NULL && atoi(env) != 0);
+            if (env != NULL && env[0] != '\0') {
+                ggml_cpu_macro_fuse_enabled = (atoi(env) != 0);
+            }
         }
 
         is_first_call = false;

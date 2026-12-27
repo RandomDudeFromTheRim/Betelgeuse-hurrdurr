@@ -176,6 +176,32 @@ static const float * get_or_init_mti_kbar(
 
 } // namespace
 
+void ggml_cuda_mti_evict_range(int device, const void * base, size_t size) {
+    if (!g_mti_has_entries.load(std::memory_order_acquire) || !base || size == 0) {
+        return;
+    }
+    const uintptr_t lo = (uintptr_t) base;
+    const uintptr_t hi = lo + size;
+    std::lock_guard<std::mutex> lock(g_mti_mtx);
+    bool set_dev = false;
+    for (auto it = g_mti_map.begin(); it != g_mti_map.end(); ) {
+        const uintptr_t p = (uintptr_t) it->first.k_buf;
+        if (it->first.device == device && p >= lo && p < hi) {
+            if (it->second && it->second->d_kbar) {
+                if (!set_dev) { cudaSetDevice(device); set_dev = true; }
+                cudaFree(it->second->d_kbar);
+                it->second->d_kbar = nullptr;
+            }
+            it = g_mti_map.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (g_mti_map.empty()) {
+        g_mti_has_entries.store(false, std::memory_order_release);
+    }
+}
+
 typedef void (*set_rows_kernel_t)(const char * src, char * dst);
 
 // Generic quantized set_rows kernel template

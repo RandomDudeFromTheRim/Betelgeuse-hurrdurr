@@ -4483,7 +4483,12 @@ static void ggml_gemm_iq4_xs_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs,
     const int nb = n / QK_K;
 
     // Unpack each 4-column block_q8_Kx4 group into 4 contiguous block_q8_K vectors and invoke AVX2 GEMV
-    std::vector<block_q8_K> tmp_a((size_t) 4 * nb);
+    // Reuse per-thread scratch to eliminate multithreaded heap malloc/free contention in the MoE hot path.
+    thread_local std::vector<block_q8_K> tmp_a;
+    const size_t need_a = (size_t) 4 * nb;
+    if (tmp_a.size() < need_a) {
+        tmp_a.resize(need_a);
+    }
     for (int y = 0; y < nr / 4; ++y) {
         const block_q8_Kx4 * a4 = (const block_q8_Kx4 *) vy + (size_t) y * nb;
         for (int ibl = 0; ibl < nb; ++ibl) {

@@ -737,12 +737,12 @@ struct RoShiftLayerEntry {
     __half2       * d_mc_h2    = nullptr; // packed (m_med, col_norm)
     float         * d_b_lazy   = nullptr;
 
-    ~RoShiftLayerEntry() {
-        if (device >= 0) cudaSetDevice(device);
-        if (d_w)        cudaFree(d_w);
-        if (d_s)        cudaFree(d_s);
-        if (d_mc_h2)    cudaFree(d_mc_h2);
-        if (d_b_lazy)   cudaFree(d_b_lazy);
+    void release() {
+        if (device >= 0 && (d_w || d_s || d_mc_h2 || d_b_lazy)) cudaSetDevice(device);
+        if (d_w)      { cudaFree(d_w);      d_w      = nullptr; }
+        if (d_s)      { cudaFree(d_s);      d_s      = nullptr; }
+        if (d_mc_h2)  { cudaFree(d_mc_h2);  d_mc_h2  = nullptr; }
+        if (d_b_lazy) { cudaFree(d_b_lazy); d_b_lazy = nullptr; }
     }
 };
 
@@ -755,10 +755,7 @@ struct RoShiftScratch {
 
     bool ensure(int dev, int K) {
         if (d_idx && device == dev && K <= max_K) return true;
-        if (d_nnz) cudaFree(d_nnz);
-        if (d_idx) cudaFree(d_idx);
-        if (d_val) cudaFree(d_val);
-        d_nnz = nullptr; d_idx = nullptr; d_val = nullptr;
+        release();
         device = dev;
         max_K  = K;
         if (cudaMalloc(&d_nnz, sizeof(int32_t)) != cudaSuccess) return false;
@@ -767,11 +764,13 @@ struct RoShiftScratch {
         return true;
     }
 
-    ~RoShiftScratch() {
-        if (device >= 0) cudaSetDevice(device);
-        if (d_nnz) cudaFree(d_nnz);
-        if (d_idx) cudaFree(d_idx);
-        if (d_val) cudaFree(d_val);
+    void release() {
+        if (device >= 0 && (d_nnz || d_idx || d_val)) cudaSetDevice(device);
+        if (d_nnz) { cudaFree(d_nnz); d_nnz = nullptr; }
+        if (d_idx) { cudaFree(d_idx); d_idx = nullptr; }
+        if (d_val) { cudaFree(d_val); d_val = nullptr; }
+        max_K = 0;
+        device = -1;
     }
 };
 
@@ -787,6 +786,7 @@ struct RoShiftKeyHash {
 };
 
 static std::mutex g_rs_mutex;
+static std::atomic<bool> g_rs_has_entries{false};
 static std::unordered_map<RoShiftKey, std::unique_ptr<RoShiftLayerEntry>, RoShiftKeyHash> g_rs_cache;
 static RoShiftScratch g_rs_scratch;
 static std::atomic<bool> g_rs_logged_decode{false};
@@ -921,10 +921,39 @@ static RoShiftLayerEntry * get_or_build_entry(
 
     auto * ptr = entry.get();
     g_rs_cache.emplace(key, std::move(entry));
+    g_rs_has_entries.store(true, std::memory_order_release);
     return ptr;
 }
 
 } // namespace
+
+void ggml_cuda_roshift_down_evict_range(int device, const void * base, size_t size) {
+    if (!g_rs_has_entries.load(std::memory_order_acquire) || !base || size == 0) {
+        return;
+    }
+    const uintptr_t lo = (uintptr_t) base;
+    const uintptr_t hi = lo + size;
+    std::lock_guard<std::mutex> lock(g_rs_mutex);
+    bool removed_any = false;
+    bool dev_has_remaining = false;
+    for (auto it = g_rs_cache.begin(); it != g_rs_cache.end(); ) {
+        const uintptr_t p = (uintptr_t) it->first.data;
+        if (it->first.device == device && p >= lo && p < hi) {
+            if (it->second) it->second->release();
+            it = g_rs_cache.erase(it);
+            removed_any = true;
+        } else {
+            if (it->first.device == device) dev_has_remaining = true;
+            ++it;
+        }
+    }
+    if (removed_any && !dev_has_remaining && g_rs_scratch.device == device) {
+        g_rs_scratch.release();
+    }
+    if (g_rs_cache.empty()) {
+        g_rs_has_entries.store(false, std::memory_order_release);
+    }
+}
 
 bool ggml_cuda_roshift_down_needs_graph_bypass(const ggml_tensor * node) {
     const auto & cfg = get_roshift_config();

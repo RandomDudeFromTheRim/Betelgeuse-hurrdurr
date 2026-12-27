@@ -16,3 +16,6 @@ bool ggml_cuda_roshift_down_mul_mat(
 // Returns true only while a qualifying ffn_down layer still needs one-time repack/calibration
 // (so CUDA graph capture waits until steady-state decode, then captures RoShift inside the graph!).
 bool ggml_cuda_roshift_down_needs_graph_bypass(const ggml_tensor * node);
+
+// Release any cached RoShift entries whose weight pointer falls in [base, base + size).
+void ggml_cuda_roshift_down_evict_range(int device, const void * base, size_t size);
