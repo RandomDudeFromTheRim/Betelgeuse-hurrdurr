@@ -282,11 +282,33 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    // Softmax shift-invariance (MTI clutter subtraction) breaks when attention logits pass through
+    // nonlinear softcapping (e.g. Gemma 2/3, Grok) or compete with unshifted learned attn_sinks.
+    const bool mti_has_softcap = hparams.attn_soft_cap && hparams.f_attn_logit_softcapping > 0.0f;
+    bool mti_has_sinks = false;
+    for (const auto & l : layers) {
+        if (model.layers[l.il].attn_sinks != nullptr) {
+            mti_has_sinks = true;
+            break;
+        }
+    }
+    const bool mti_unsafe = mti_has_softcap || mti_has_sinks;
+
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
+        if (mti_unsafe && buf && !ggml_backend_buffer_is_host(buf)) {
+            ggml_kv_mti_block_range(ggml_backend_buffer_get_base(buf), ggml_backend_buffer_get_size(buf));
+        }
+
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+    if (mti_unsafe) {
+        LLAMA_LOG_INFO("%s: MTI KV clutter subtraction disabled for this cache (%s%s%s)\n", __func__,
+                mti_has_softcap ? "attn_logit_softcapping" : "",
+                (mti_has_softcap && mti_has_sinks) ? " + " : "",
+                mti_has_sinks ? "attn_sinks" : "");
     }
 
     {

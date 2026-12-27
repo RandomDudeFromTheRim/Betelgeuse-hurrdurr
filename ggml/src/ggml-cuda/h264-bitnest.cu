@@ -954,14 +954,30 @@ struct BitNestEntry {
     }
 };
 
-// Shared Q_basis per (device, layer, group) so attn_q/k/v and ffn_gate/up share Q_basis & alpha!
+// Shared Q_basis per (device, layer, group, buf_base) so attn_q/k/v and ffn_gate/up within one model
+// share Q_basis & alpha while separate models on the same GPU never collide!
 struct SubblockKey {
     int device, layer, group;
-    bool operator==(const SubblockKey & o) const { return device == o.device && layer == o.layer && group == o.group; }
+    const void * buf_base;
+    bool operator==(const SubblockKey & o) const {
+        return device == o.device && layer == o.layer && group == o.group && buf_base == o.buf_base;
+    }
 };
 struct SubblockKeyHash {
     size_t operator()(const SubblockKey & k) const {
-        return ((size_t) k.device * 1315423911ULL) ^ ((size_t) k.layer * 2654435761ULL) ^ (size_t) k.group;
+        return ((size_t) k.device * 1315423911ULL) ^ ((size_t) k.layer * 2654435761ULL) ^
+               ((size_t) k.group * 40503ULL) ^ std::hash<const void *>{}(k.buf_base);
+    }
+};
+
+struct H264ScratchKey {
+    int          device;
+    cudaStream_t stream;
+    bool operator==(const H264ScratchKey & o) const noexcept { return device == o.device && stream == o.stream; }
+};
+struct H264ScratchKeyHash {
+    size_t operator()(const H264ScratchKey & k) const noexcept {
+        return std::hash<const void *>{}((const void *) k.stream) ^ ((size_t) k.device << 7);
     }
 };
 
@@ -1009,13 +1025,16 @@ struct H264Scratch {
     int        max_M           = 0;
     int        max_B           = 0;
 
-    bool ensure(int dev, int M, int K, int B) {
+    bool ensure(int dev, cudaStream_t stream, int M, int K, int B) {
         const size_t need_f16 = std::max((size_t) M * K * sizeof(half),
                                          (size_t) M * (K >> 6) * (4 * sizeof(uint64_t) + sizeof(half)));
         if (device == dev && need_f16 <= fp16_cap_bytes && M <= max_M && K <= max_K && B <= max_B && d_repack_or_f16) {
             return true;
         }
         if (device >= 0) cudaSetDevice(device);
+        if (d_repack_or_f16 || d_vbr_yg || d_alpha) {
+            cudaStreamSynchronize(stream);
+        }
         if (need_f16 > fp16_cap_bytes) {
             if (d_repack_or_f16) cudaFree(d_repack_or_f16);
             d_repack_or_f16 = nullptr;
@@ -1097,11 +1116,26 @@ static std::mutex g_bn_mutex;
 static std::atomic<bool> g_bn_has_entries{false};
 static std::unordered_map<EntryKey, std::unique_ptr<BitNestEntry>, EntryKeyHash> g_bn_entries;
 static std::unordered_map<SubblockKey, std::unique_ptr<SubblockQ>, SubblockKeyHash> g_bn_subblocks;
-static H264Scratch g_bn_scratch;
+static std::unordered_map<H264ScratchKey, std::unique_ptr<H264Scratch>, H264ScratchKeyHash> g_bn_scratches;
 static std::atomic<bool> g_bn_logged_decode{false};
 static size_t g_bn_total_y_bytes = 0;
 static size_t g_bn_total_q_bytes = 0;
 static int    g_bn_max_layer_seen = 1;
+
+static H264Scratch & get_bn_scratch_locked(int dev, cudaStream_t stream) {
+    const H264ScratchKey sk{ dev, stream };
+    auto it = g_bn_scratches.find(sk);
+    if (it != g_bn_scratches.end()) return *it->second;
+    auto sc = std::make_unique<H264Scratch>();
+    sc->device = dev;
+    H264Scratch & ref = *sc;
+    g_bn_scratches.emplace(sk, std::move(sc));
+    return ref;
+}
+
+static inline const void * h264_tensor_buf_base(const ggml_tensor * w) {
+    return (w && w->buffer) ? ggml_backend_buffer_get_base(w->buffer) : nullptr;
+}
 
 static void dispatch_repack_2plus2(
         ggml_type type, const void * src_data, size_t nb01, int M, int K,
@@ -1119,8 +1153,8 @@ static void dispatch_repack_2plus2(
     }
 }
 
-static SubblockQ * get_or_create_subblock(int dev, int layer, int group, int K, int max_B) {
-    SubblockKey sk{dev, layer, group};
+static SubblockQ * get_or_create_subblock(int dev, int layer, int group, const void * buf_base, int K, int max_B) {
+    SubblockKey sk{dev, layer, group, buf_base};
     auto it = g_bn_subblocks.find(sk);
     if (it != g_bn_subblocks.end()) return it->second.get();
     auto sb = std::make_unique<SubblockQ>();
@@ -1136,6 +1170,7 @@ static SubblockQ * get_or_create_subblock(int dev, int layer, int group, int K, 
         const size_t c_bytes = (size_t) max_B * (max_B + 1) * sizeof(float);
         if (cudaMalloc(&sb->d_Q, q_bytes) != cudaSuccess ||
             cudaMalloc(&sb->d_gs_coeffs_batch, c_bytes) != cudaSuccess) {
+            sb->release();
             return nullptr;
         }
         g_bn_total_q_bytes += q_bytes;
@@ -1150,6 +1185,7 @@ static BitNestEntry * get_or_build_bitnest(
         const ggml_tensor * w,
         int layer, int group,
         const H264Config & cfg,
+        H264Scratch & bn_sc,
         bool is_decode_first) {
     const EntryKey key{w->data, ctx.device};
     auto it = g_bn_entries.find(key);
@@ -1157,9 +1193,6 @@ static BitNestEntry * get_or_build_bitnest(
         return it->second->failed ? nullptr : it->second.get();
     }
 
-    // If a layer reaches decode (nt == 1) before seeing a multi-token prefill (e.g. startup warmup
-    // or the final layer blk.N-1 sliced to n_outputs=1), simply stay native Q4_K without poisoning
-    // g_bn_entries so real multi-token prefills after warmup still activate H.264 BitNest!
     if (is_decode_first && cfg.max_B > 0) {
         return nullptr;
     }
@@ -1179,8 +1212,9 @@ static BitNestEntry * get_or_build_bitnest(
     const size_t bn_bytes = 4 * p_bytes + s_bytes;
     const size_t y_bytes  = (size_t) cfg.max_B * e->M * sizeof(half);
 
-    if (!g_bn_scratch.ensure(ctx.device, e->M, e->K, cfg.max_B) ||
-        !get_or_create_subblock(ctx.device, layer, group, e->K, cfg.max_B)) {
+    cudaStream_t stream = ctx.stream();
+    if (!bn_sc.ensure(ctx.device, stream, e->M, e->K, cfg.max_B) ||
+        !get_or_create_subblock(ctx.device, layer, group, h264_tensor_buf_base(w), e->K, cfg.max_B)) {
         e->failed = true;
         g_bn_entries.emplace(key, std::move(e));
         return nullptr;
@@ -1200,9 +1234,8 @@ static BitNestEntry * get_or_build_bitnest(
         g_bn_total_y_bytes += y_bytes;
     }
 
-    // One-time IN-PLACE repack into src0->data via reusable scratch buffer (ZERO extra weight VRAM!)
-    cudaStream_t stream = ctx.stream();
-    uint8_t * sc_base = (uint8_t *) g_bn_scratch.d_repack_or_f16;
+    // One-time IN-PLACE repack into src0->data via per-(device,stream) scratch buffer (ZERO extra weight VRAM!)
+    uint8_t * sc_base = (uint8_t *) bn_sc.d_repack_or_f16;
     uint64_t * sc_p3  = (uint64_t *) sc_base;
     uint64_t * sc_p2  = (uint64_t *) (sc_base + p_bytes);
     half     * sc_rms = (half *)     (sc_base + 2 * p_bytes);
@@ -1241,6 +1274,7 @@ static __global__ void k_bn_f32_to_f16(const float * __restrict__ src, half * __
 static void run_bitnest_4pl_exact(
         ggml_backend_cuda_context & ctx,
         const BitNestEntry & e,
+        H264Scratch & bn_sc,
         const float * d_x,
         float * d_y,
         int nt) {
@@ -1251,13 +1285,9 @@ static void run_bitnest_4pl_exact(
         return;
     }
 
-    // nt > 1: dequantize W (4 planes -> FP16 [M x K]) + cast X? No: cublasGemmEx supports F16*F32?
-    // Actually cuBLAS requires matching A/B types (F16*F16->F32) or F32*F32!
-    // Check: convert X[nt x K] F32->F16 right after W_f16 (tiny: nt*K*2B <= 5MB!), OR reuse ggml_cuda_pool_alloc!
     ggml_cuda_pool_alloc<half> x_f16(ctx.pool(), (size_t) nt * e.K);
-    // Simple cast kernel? We can reuse k_bitnest_dequant_f16 for W and a tiny lambda/kernel for X!
     const int total_warps = e.M * (e.K >> 6);
-    half * d_w_f16 = (half *) g_bn_scratch.d_repack_or_f16;
+    half * d_w_f16 = (half *) bn_sc.d_repack_or_f16;
     k_bitnest_dequant_f16<<<(total_warps + 7) / 8, 256, 0, stream>>>(
             e.d_p3, e.d_p2, e.d_rms, e.d_p1, e.d_p0, d_w_f16, e.M, e.K);
 
@@ -1286,6 +1316,7 @@ static void run_bitnest_4pl_exact(
 static void populate_basis_from_prefill(
         SubblockQ & sb,
         BitNestEntry & e,
+        H264Scratch & bn_sc,
         const float * d_x,
         const float * d_y,
         int nt,
@@ -1306,7 +1337,7 @@ static void populate_basis_from_prefill(
         for (int i = 0; i < count; ++i) {
             const float * x_tok = d_x + (size_t) (start + i) * sb.K;
             float * c_row = sb.d_gs_coeffs_batch + (size_t) i * stride_c;
-            k_gs_ortho_q_step<<<1, 512, 0, stream>>>(x_tok, sb.d_Q, g_bn_scratch.d_gs_v, c_row, i, i, sb.K);
+            k_gs_ortho_q_step<<<1, 512, 0, stream>>>(x_tok, sb.d_Q, bn_sc.d_gs_v, c_row, i, i, sb.K);
         }
         sb.B_static = count;
         sb.cur_B    = count;
@@ -1383,23 +1414,25 @@ bool ggml_cuda_h264_bitnest_mul_mat(
     if (group == 0) return false;
 
     const int nt = (int) src1->ne[1];
+    cudaStream_t stream = ctx.stream();
     std::lock_guard<std::mutex> lock(g_bn_mutex);
-    BitNestEntry * e = get_or_build_bitnest(ctx, src0, layer, group, cfg, nt == 1);
+    H264Scratch & bn_sc = get_bn_scratch_locked(ctx.device, stream);
+    BitNestEntry * e = get_or_build_bitnest(ctx, src0, layer, group, cfg, bn_sc, nt == 1);
     if (!e) return false;
-    SubblockQ * sb = get_or_create_subblock(ctx.device, layer, group, e->K, cfg.max_B);
+    if (!bn_sc.ensure(ctx.device, stream, e->M, e->K, cfg.max_B)) return false;
+    SubblockQ * sb = get_or_create_subblock(ctx.device, layer, group, h264_tensor_buf_base(src0), e->K, cfg.max_B);
     if (!sb) return false;
 
     const float * d_x = (const float *) src1->data;
     float       * d_y = (float *) dst->data;
-    cudaStream_t stream = ctx.stream();
 
     const int smode = g_h264_spec_mode.load(std::memory_order_relaxed);
     const bool force_4pl = (nt > 1) || (cfg.planes == 4) || (smode == 2) || (cfg.max_B > 0 && e->y_B == 0);
 
     if (force_4pl) {
-        run_bitnest_4pl_exact(ctx, *e, d_x, d_y, nt);
+        run_bitnest_4pl_exact(ctx, *e, bn_sc, d_x, d_y, nt);
         if (nt >= 8) {
-            populate_basis_from_prefill(*sb, *e, d_x, d_y, nt, cfg, stream);
+            populate_basis_from_prefill(*sb, *e, bn_sc, d_x, d_y, nt, cfg, stream);
         }
         return true;
     }
@@ -1413,18 +1446,18 @@ bool ggml_cuda_h264_bitnest_mul_mat(
 
     const int n_blk = e->K >> 6;
     k_h264_proj_alpha<<<std::max(1, sb->max_B), 256, 0, stream>>>(
-            d_x, sb->d_Q, g_bn_scratch.d_alpha, g_bn_scratch.d_norm_sq, sb->d_cur_B, e->K);
+            d_x, sb->d_Q, bn_sc.d_alpha, bn_sc.d_norm_sq, sb->d_cur_B, e->K);
     k_h264_sub_and_bitslice4<<<(n_blk + 3) / 4, 128, 0, stream>>>(
-            d_x, sb->d_Q, g_bn_scratch.d_alpha, sb->d_cur_B, e->K,
-            g_bn_scratch.d_xp, g_bn_scratch.d_xsc, g_bn_scratch.d_xsum,
-            g_bn_scratch.d_r_f16, g_bn_scratch.d_norm_sq);
+            d_x, sb->d_Q, bn_sc.d_alpha, sb->d_cur_B, e->K,
+            bn_sc.d_xp, bn_sc.d_xsc, bn_sc.d_xsum,
+            bn_sc.d_r_f16, bn_sc.d_norm_sq);
 
     const size_t smem = (size_t) (4 * n_blk) * sizeof(uint64_t) +
                         (size_t) n_blk * (sizeof(float) + sizeof(int32_t)) +
                         (size_t) std::max(1, sb->max_B) * sizeof(float);
     k_h264_bitnest_2pl_matvec<<<(e->M + 15) / 16, 256, smem, stream>>>(
-            e->d_p3, e->d_p2, e->d_rms, e->d_Y, g_bn_scratch.d_alpha,
-            g_bn_scratch.d_xp, g_bn_scratch.d_xsc, g_bn_scratch.d_xsum,
+            e->d_p3, e->d_p2, e->d_rms, e->d_Y, bn_sc.d_alpha,
+            bn_sc.d_xp, bn_sc.d_xsc, bn_sc.d_xsum,
             sb->d_cur_B, d_y, e->M, e->K, e->max_B);
     return true;
 }
@@ -1447,23 +1480,24 @@ bool ggml_cuda_h264_bitnest_fused_glu(
     const int gu = h264_tensor_group(up_w,   cfg, lu);
     if (gg != 2 || gu != 2 || lg != lu) return false;
 
+    cudaStream_t stream = ctx.stream();
     std::lock_guard<std::mutex> lock(g_bn_mutex);
-    BitNestEntry * eg = get_or_build_bitnest(ctx, gate_w, lg, 2, cfg, true);
-    BitNestEntry * eu = get_or_build_bitnest(ctx, up_w,   lu, 2, cfg, true);
+    H264Scratch & bn_sc = get_bn_scratch_locked(ctx.device, stream);
+    BitNestEntry * eg = get_or_build_bitnest(ctx, gate_w, lg, 2, cfg, bn_sc, true);
+    BitNestEntry * eu = get_or_build_bitnest(ctx, up_w,   lu, 2, cfg, bn_sc, true);
     if (!eg || !eu) return false;
-    SubblockQ * sb = get_or_create_subblock(ctx.device, lg, 2, eg->K, cfg.max_B);
+    if (!bn_sc.ensure(ctx.device, stream, eg->M, eg->K, cfg.max_B)) return false;
+    SubblockQ * sb = get_or_create_subblock(ctx.device, lg, 2, h264_tensor_buf_base(gate_w), eg->K, cfg.max_B);
     if (!sb) return false;
 
     const int smode = g_h264_spec_mode.load(std::memory_order_relaxed);
     const int B = std::min(sb->cur_B, std::min(eg->y_B, eu->y_B));
     if (cfg.planes == 4 || smode == 2 || (cfg.max_B > 0 && B == 0)) {
-        // Fall back to unfused 4-plane exact path (ggml_cuda_try_fuse returns 0 -> runs MUL_MAT, MUL_MAT, GLU!)
         return false;
     }
 
     const float * d_x = (const float *) src1->data;
     float       * d_y = (float *) dst->data;
-    cudaStream_t stream = ctx.stream();
 
     if (cfg.verbose && !g_bn_logged_decode.exchange(true)) {
         std::fprintf(stderr, "[h264-bitnest] FIRST FUSED GLU DECODE ACTIVE on %s + %s (2.25bpw 2-plane POPC, B=%d/%d, vbr_thr=%.2f, basis_vram=%.1f MiB)\n",
@@ -1472,11 +1506,11 @@ bool ggml_cuda_h264_bitnest_fused_glu(
 
     const int n_blk = eg->K >> 6;
     k_h264_proj_alpha<<<std::max(1, sb->max_B), 256, 0, stream>>>(
-            d_x, sb->d_Q, g_bn_scratch.d_alpha, g_bn_scratch.d_norm_sq, sb->d_cur_B, eg->K);
+            d_x, sb->d_Q, bn_sc.d_alpha, bn_sc.d_norm_sq, sb->d_cur_B, eg->K);
     k_h264_sub_and_bitslice4<<<(n_blk + 3) / 4, 128, 0, stream>>>(
-            d_x, sb->d_Q, g_bn_scratch.d_alpha, sb->d_cur_B, eg->K,
-            g_bn_scratch.d_xp, g_bn_scratch.d_xsc, g_bn_scratch.d_xsum,
-            g_bn_scratch.d_r_f16, g_bn_scratch.d_norm_sq);
+            d_x, sb->d_Q, bn_sc.d_alpha, sb->d_cur_B, eg->K,
+            bn_sc.d_xp, bn_sc.d_xsc, bn_sc.d_xsum,
+            bn_sc.d_r_f16, bn_sc.d_norm_sq);
 
     const size_t smem       = (size_t) (4 * n_blk) * sizeof(uint64_t) +
                               (size_t) n_blk * (sizeof(float) + sizeof(int32_t)) +
@@ -1484,23 +1518,20 @@ bool ggml_cuda_h264_bitnest_fused_glu(
     const GpuPidState * d_pid_ptr = nullptr;
     if (cfg.target_toks > 0.0f) {
         if (lg == cfg.min_layer) {
-            k_h264_gpu_pid_step<<<1, 1, 0, stream>>>(g_bn_scratch.d_pid, cfg.target_toks, cfg.vbr_thr);
+            k_h264_gpu_pid_step<<<1, 1, 0, stream>>>(bn_sc.d_pid, cfg.target_toks, cfg.vbr_thr);
         }
-        d_pid_ptr = g_bn_scratch.d_pid;
+        d_pid_ptr = bn_sc.d_pid;
     }
-    // Wave 7 T4 Chess Gambit Layer-Curved VBR: Endgame Rooks (final ~22% layers) are 21x more
-    // sensitive than Middlegame Queens (15..78% depth). Push middle layers aggressively toward
-    // 2-plane Turbo while keeping final Endgame layers crisp in 4-plane!
     float eff_vbr_thr = cfg.vbr_thr;
     if (d_pid_ptr == nullptr && cfg.vbr_thr > 0.0f && cfg.chess_curve > 0 && g_bn_max_layer_seen >= 8) {
         const float u = (float) lg / (float) g_bn_max_layer_seen;
         if (cfg.chess_curve == 1) {
-            if      (u > 0.78f) eff_vbr_thr = std::max(0.55f, cfg.vbr_thr - 0.12f); // Crisp Endgame Rooks
-            else if (u >= 0.15f) eff_vbr_thr = std::min(0.95f, cfg.vbr_thr + 0.10f); // Fast Middlegame Queens
+            if      (u > 0.78f) eff_vbr_thr = std::max(0.55f, cfg.vbr_thr - 0.12f);
+            else if (u >= 0.15f) eff_vbr_thr = std::min(0.95f, cfg.vbr_thr + 0.10f);
         } else if (cfg.chess_curve == 2) {
-            if      (u > 0.78f) eff_vbr_thr = std::max(0.60f, cfg.vbr_thr - 0.10f); // Crisp Endgame Rooks
-            else if (u >= 0.15f) eff_vbr_thr = 0.0f;                                 // Full 2-Plane Queen Sacrifice!
-            else                 eff_vbr_thr = std::min(0.92f, cfg.vbr_thr + 0.06f); // Fast Opening Gambit
+            if      (u > 0.78f) eff_vbr_thr = std::max(0.60f, cfg.vbr_thr - 0.10f);
+            else if (u >= 0.15f) eff_vbr_thr = 0.0f;
+            else                 eff_vbr_thr = std::min(0.92f, cfg.vbr_thr + 0.06f);
         }
     }
     const float vbr_thr_sq  = (eff_vbr_thr > 0.0f) ? (eff_vbr_thr * eff_vbr_thr) : 0.0f;
@@ -1510,19 +1541,19 @@ bool ggml_cuda_h264_bitnest_fused_glu(
     k_h264_bitnest_2pl_fused_glu<<<(eg->M + 15) / 16, 256, smem, stream>>>(
             eg->d_p3, eg->d_p2, eg->d_rms, eg->d_p1, eg->d_p0, eg->d_Y,
             eu->d_p3, eu->d_p2, eu->d_rms, eu->d_p1, eu->d_p0, eu->d_Y,
-            g_bn_scratch.d_alpha, g_bn_scratch.d_xp, g_bn_scratch.d_xsc, g_bn_scratch.d_xsum,
-            g_bn_scratch.d_norm_sq, sb->d_cur_B,
-            g_bn_scratch.d_vbr_yg, g_bn_scratch.d_vbr_yu,
+            bn_sc.d_alpha, bn_sc.d_xp, bn_sc.d_xsc, bn_sc.d_xsum,
+            bn_sc.d_norm_sq, sb->d_cur_B,
+            bn_sc.d_vbr_yg, bn_sc.d_vbr_yu,
             d_y, eg->M, eg->K, eg->max_B, vbr_thr_sq, ref_thr_sq, d_pid_ptr, glu_op, glu_limit);
 
     // Zero-sync rolling I-Frame refresh on genuinely novel tokens (0.2 us early-return otherwise!)
     if ((ref_thr_sq > 0.0f || d_pid_ptr != nullptr) && sb->B_static < sb->max_B) {
         k_h264_vbr_refresh_q<<<1, 512, 0, stream>>>(
-                d_x, g_bn_scratch.d_norm_sq, sb->d_Q, g_bn_scratch.d_gs_v,
-                g_bn_scratch.d_vbr_coeffs, sb->d_cur_B, sb->B_static, sb->max_B, eg->K, ref_thr_sq, d_pid_ptr);
+                d_x, bn_sc.d_norm_sq, sb->d_Q, bn_sc.d_gs_v,
+                bn_sc.d_vbr_coeffs, sb->d_cur_B, sb->B_static, sb->max_B, eg->K, ref_thr_sq, d_pid_ptr);
         k_h264_vbr_refresh_y2<<<(eg->M + 255) / 256, 256, 0, stream>>>(
-                g_bn_scratch.d_vbr_yg, g_bn_scratch.d_vbr_yu, g_bn_scratch.d_norm_sq,
-                g_bn_scratch.d_vbr_coeffs, eg->d_Y, eu->d_Y, eg->M, eg->max_B, ref_thr_sq, d_pid_ptr);
+                bn_sc.d_vbr_yg, bn_sc.d_vbr_yu, bn_sc.d_norm_sq,
+                bn_sc.d_vbr_coeffs, eg->d_Y, eu->d_Y, eg->M, eg->max_B, ref_thr_sq, d_pid_ptr);
     }
     return true;
 }
@@ -1534,7 +1565,14 @@ void ggml_cuda_h264_bitnest_evict_range(int device, const void * base, size_t si
     const uintptr_t lo = (uintptr_t) base;
     const uintptr_t hi = lo + size;
     std::lock_guard<std::mutex> lock(g_bn_mutex);
-    bool removed_any = false;
+    bool will_remove = false;
+    for (const auto & kv : g_bn_entries) {
+        const uintptr_t p = (uintptr_t) kv.first.data;
+        if (kv.first.device == device && p >= lo && p < hi) { will_remove = true; break; }
+    }
+    if (!will_remove) return;
+    cudaSetDevice(device);
+    cudaDeviceSynchronize(); // drain in-flight kernels before cudaFree!
     bool dev_has_remaining = false;
     for (auto it = g_bn_entries.begin(); it != g_bn_entries.end(); ) {
         const uintptr_t p = (uintptr_t) it->first.data;
@@ -1545,28 +1583,36 @@ void ggml_cuda_h264_bitnest_evict_range(int device, const void * base, size_t si
                 it->second->release();
             }
             it = g_bn_entries.erase(it);
-            removed_any = true;
         } else {
             if (it->first.device == device) dev_has_remaining = true;
             ++it;
         }
     }
-    if (removed_any && !dev_has_remaining) {
-        for (auto it = g_bn_subblocks.begin(); it != g_bn_subblocks.end(); ) {
+    // Evict subblocks belonging to the freed buffer range (or all on device if empty)
+    for (auto it = g_bn_subblocks.begin(); it != g_bn_subblocks.end(); ) {
+        const uintptr_t sb_p = (uintptr_t) it->first.buf_base;
+        const bool match_buf = (sb_p >= lo && sb_p < hi);
+        if (it->first.device == device && (match_buf || !dev_has_remaining)) {
+            if (it->second) {
+                const size_t qb = (size_t) it->second->max_B * (size_t) it->second->K * sizeof(half);
+                if (g_bn_total_q_bytes >= qb) g_bn_total_q_bytes -= qb;
+                it->second->release();
+            }
+            it = g_bn_subblocks.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (!dev_has_remaining) {
+        for (auto it = g_bn_scratches.begin(); it != g_bn_scratches.end(); ) {
             if (it->first.device == device) {
-                if (it->second) {
-                    const size_t qb = (size_t) it->second->max_B * (size_t) it->second->K * sizeof(half);
-                    if (g_bn_total_q_bytes >= qb) g_bn_total_q_bytes -= qb;
-                    it->second->release();
-                }
-                it = g_bn_subblocks.erase(it);
+                if (it->second) it->second->release();
+                it = g_bn_scratches.erase(it);
             } else {
                 ++it;
             }
         }
-        if (g_bn_scratch.device == device) {
-            g_bn_scratch.release();
-        }
+        g_bn_max_layer_seen = 1;
     }
     if (g_bn_entries.empty()) {
         g_bn_has_entries.store(false, std::memory_order_release);

@@ -104,6 +104,7 @@ static const float * get_or_init_mti_kbar(
     const auto & cfg = get_mti_config();
     if (!cfg.enabled) return nullptr;
     if (!src0 || !src1 || !dst) return nullptr;
+    if (ggml_kv_mti_is_blocked(dst->data)) return nullptr;
     if (src0->type != GGML_TYPE_F32 || !mti_is_quant_k_type(dst->type)) return nullptr;
     if (src0->ne[2] != 1 || src0->ne[3] != 1) return nullptr;
     // Strictly apply ONLY to K-cache writes (NEVER V-cache! Softmax shift invariance is K-only!)
@@ -183,12 +184,18 @@ void ggml_cuda_mti_evict_range(int device, const void * base, size_t size) {
     const uintptr_t lo = (uintptr_t) base;
     const uintptr_t hi = lo + size;
     std::lock_guard<std::mutex> lock(g_mti_mtx);
-    bool set_dev = false;
+    bool will_remove = false;
+    for (const auto & kv : g_mti_map) {
+        const uintptr_t p = (uintptr_t) kv.first.k_buf;
+        if (kv.first.device == device && p >= lo && p < hi) { will_remove = true; break; }
+    }
+    if (!will_remove) return;
+    cudaSetDevice(device);
+    cudaDeviceSynchronize(); // drain in-flight kernels before cudaFree!
     for (auto it = g_mti_map.begin(); it != g_mti_map.end(); ) {
         const uintptr_t p = (uintptr_t) it->first.k_buf;
         if (it->first.device == device && p >= lo && p < hi) {
             if (it->second && it->second->d_kbar) {
-                if (!set_dev) { cudaSetDevice(device); set_dev = true; }
                 cudaFree(it->second->d_kbar);
                 it->second->d_kbar = nullptr;
             }

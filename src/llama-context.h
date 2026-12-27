@@ -594,6 +594,9 @@ private:
     // true until then, because the first output_reserve() runs before any graph is reserved
     bool graph_has_logits = true;
 
+    // true when caller explicitly requested params.n_outputs_max > 0 (disables auto graph_reserve output cap)
+    bool n_outputs_max_explicit = false;
+
     // state of sched_copy_experts, reset before each graph compute
     struct copy_experts_info {
         const ggml_tensor *  ids = nullptr;

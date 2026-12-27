@@ -1086,6 +1086,7 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     if (ctx && ctx->dev_ptr && buffer->size > 0) {
         ggml_cuda_lmhead_sieve_evict_range(ctx->device, ctx->dev_ptr, buffer->size);
         ggml_cuda_mti_evict_range(ctx->device, ctx->dev_ptr, buffer->size);
+        ggml_kv_mti_unblock_range(ctx->dev_ptr, buffer->size);
         ggml_cuda_roshift_down_evict_range(ctx->device, ctx->dev_ptr, buffer->size);
         ggml_cuda_h264_bitnest_evict_range(ctx->device, ctx->dev_ptr, buffer->size);
     }

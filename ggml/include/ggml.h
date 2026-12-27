@@ -2989,6 +2989,11 @@ extern "C" {
     GGML_API void                             ggml_lmhead_set_grammar_allow(const int32_t * ids, int64_t n_allowed, int64_t vocab_size);
     GGML_API struct ggml_lmhead_grammar_allow ggml_lmhead_get_grammar_allow(void);
 
+    // KV-cache MTI opt-out registry (blocks shift-non-invariant caches: logit softcap / attn_sinks)
+    GGML_API void ggml_kv_mti_block_range  (const void * base, size_t size);
+    GGML_API void ggml_kv_mti_unblock_range(const void * base, size_t size);
+    GGML_API bool ggml_kv_mti_is_blocked   (const void * ptr);
+
 #ifdef  __cplusplus
 }
 #endif

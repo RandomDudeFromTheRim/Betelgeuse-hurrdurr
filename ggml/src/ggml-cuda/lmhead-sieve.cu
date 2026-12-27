@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -752,8 +753,21 @@ struct CudaSieveEntry {
     // normal teardown releases deterministically via ggml_cuda_lmhead_sieve_evict_range().
 };
 
-// Shared per-device scratch across all active sieve entries (eliminates duplicate scratch VRAM
-// when target + draft models both use lmhead-sieve, and releases cleanly on last-entry eviction).
+// Per-(device, stream) scratch so multiple contexts/streams/GPUs never alias async scratch
+// buffers concurrently, and single-stream launches stay FIFO-ordered with zero host sync.
+struct CudaSieveScratchKey {
+    int          device;
+    cudaStream_t stream;
+    bool operator==(const CudaSieveScratchKey & o) const noexcept {
+        return device == o.device && stream == o.stream;
+    }
+};
+struct CudaSieveScratchKeyHash {
+    size_t operator()(const CudaSieveScratchKey & k) const noexcept {
+        return std::hash<const void *>{}((const void *) k.stream) ^ ((size_t) k.device << 7);
+    }
+};
+
 struct CudaSieveScratch {
     int        device        = -1;
     int        max_D         = 0;
@@ -777,11 +791,8 @@ struct CudaSieveScratch {
     uint32_t           * d_allow_bits = nullptr;
     std::vector<uint32_t> h_allow_bits;
 
-    void ensure_common(int dev, int V, int D) {
-        if (device != dev) {
-            release();
-            device = dev;
-        }
+    void ensure_common(int dev, cudaStream_t stream, int V, int D) {
+        if (device < 0) device = dev;
         if (!d_minmax) {
             CUDA_CHECK(cudaMalloc(&d_minmax,     2u * sizeof(uint32_t)));
             CUDA_CHECK(cudaMalloc(&d_hist,       1024u * sizeof(uint32_t)));
@@ -791,13 +802,13 @@ struct CudaSieveScratch {
             CUDA_CHECK(cudaMalloc(&d_max_pair,   sizeof(unsigned long long)));
         }
         if (D > max_D || !d_lut) {
-            if (d_lut) cudaFree(d_lut);
+            if (d_lut) { cudaStreamSynchronize(stream); cudaFree(d_lut); }
             d_lut = nullptr;
             CUDA_CHECK(cudaMalloc(&d_lut, (size_t) (D >> 2) * 16u * sizeof(int8_t)));
             max_D = D;
         }
         if (V > max_V || !d_scores) {
-            if (d_scores) cudaFree(d_scores);
+            if (d_scores) { cudaStreamSynchronize(stream); cudaFree(d_scores); }
             d_scores = nullptr;
             CUDA_CHECK(cudaMalloc(&d_scores, (size_t) V * sizeof(float)));
             max_V = V;
@@ -831,17 +842,29 @@ struct CudaSieveScratch {
 static std::mutex                                   g_cuda_sieve_mtx;
 static std::atomic<bool>                            g_cuda_sieve_has_entries{false};
 static std::vector<std::unique_ptr<CudaSieveEntry>> g_cuda_sieve_cache;
-static CudaSieveScratch                             g_cuda_sieve_scratch;
+static std::unordered_map<CudaSieveScratchKey, std::unique_ptr<CudaSieveScratch>, CudaSieveScratchKeyHash> g_cuda_sieve_scratches;
 
-static CudaSieveEntry * get_or_create_cuda_entry(int device, const ggml_tensor * src0) {
+static CudaSieveScratch & get_sieve_scratch_locked(int device, cudaStream_t stream) {
+    const CudaSieveScratchKey sk{ device, stream };
+    auto it = g_cuda_sieve_scratches.find(sk);
+    if (it != g_cuda_sieve_scratches.end()) return *it->second;
+    auto sc = std::make_unique<CudaSieveScratch>();
+    sc->device = device;
+    CudaSieveScratch & ref = *sc;
+    g_cuda_sieve_scratches.emplace(sk, std::move(sc));
+    return ref;
+}
+
+static CudaSieveEntry * get_or_create_cuda_entry_locked(int device, const ggml_tensor * src0) {
     const CudaSieveKey key{ device, src0->data, src0->ne[0], src0->ne[1], src0->type };
-    std::lock_guard<std::mutex> lock(g_cuda_sieve_mtx);
     for (auto & p : g_cuda_sieve_cache) {
         if (p->key == key) {
             return p.get();
         }
     }
     if (g_cuda_sieve_cache.size() >= 4) {
+        cudaSetDevice(g_cuda_sieve_cache.front()->key.device);
+        cudaDeviceSynchronize();
         g_cuda_sieve_cache.front()->release();
         g_cuda_sieve_cache.erase(g_cuda_sieve_cache.begin());
     }
@@ -975,16 +998,17 @@ bool ggml_cuda_lmhead_sieve_mul_mat(ggml_backend_cuda_context & ctx,
     const int V = (int) src0->ne[1];
     const int D = (int) src0->ne[0];
 
-    CudaSieveEntry * entry = get_or_create_cuda_entry(ctx.device, src0);
+    // Hold ONE lock scope across entry lookup, per-(device, stream) scratch ensure, and kernel launch
     std::lock_guard<std::mutex> lock(g_cuda_sieve_mtx);
-    CudaSieveScratch & sc = g_cuda_sieve_scratch;
+    CudaSieveEntry * entry = get_or_create_cuda_entry_locked(ctx.device, src0);
+    CudaSieveScratch & sc = get_sieve_scratch_locked(ctx.device, stream);
 
     // Mode 1: Pure Exact Pre-lm_head Grammar Skip (100% lossless, zero 1-bit index needed!)
     if (has_grammar && (!cfg.enabled || gallow.n_allowed <= cfg.grammar_exact_mx)) {
-        sc.ensure_common(ctx.device, V, D);
+        sc.ensure_common(ctx.device, stream, V, D);
         const int M = (int) gallow.n_allowed;
         if (sc.allow_ids_cap < M) {
-            if (sc.d_allow_ids) cudaFree(sc.d_allow_ids);
+            if (sc.d_allow_ids) { cudaStreamSynchronize(stream); cudaFree(sc.d_allow_ids); }
             const int64_t new_cap = std::max<int64_t>(M, 8192);
             CUDA_CHECK(cudaMalloc(&sc.d_allow_ids, (size_t) new_cap * sizeof(int32_t)));
             sc.allow_ids_cap = new_cap;
@@ -1003,7 +1027,7 @@ bool ggml_cuda_lmhead_sieve_mul_mat(ggml_backend_cuda_context & ctx,
     }
 
     // Modes 2 & 3: Coalesced uint4 1-bit Continuous-h LUT Sieve (+ optional grammar bitset mask)
-    sc.ensure_common(ctx.device, V, D);
+    sc.ensure_common(ctx.device, stream, V, D);
     if (!entry->index_built) {
         launch_build_1bit_index(src0, entry, stream);
     }
@@ -1011,7 +1035,7 @@ bool ggml_cuda_lmhead_sieve_mul_mat(ggml_backend_cuda_context & ctx,
     const int K = (int) std::min<int64_t>(cfg.top_k, has_grammar ? gallow.n_allowed : V);
     const int K_max = cfg.use_spaghetti ? (int) std::min<int64_t>(std::max<int64_t>(K, 4096), has_grammar ? gallow.n_allowed : V) : K;
     if (sc.cand_cap < K_max) {
-        if (sc.d_cand_idx) cudaFree(sc.d_cand_idx);
+        if (sc.d_cand_idx) { cudaStreamSynchronize(stream); cudaFree(sc.d_cand_idx); }
         const int64_t new_cap = std::max<int64_t>(K_max, 4096);
         CUDA_CHECK(cudaMalloc(&sc.d_cand_idx, (size_t) new_cap * sizeof(int32_t)));
         sc.cand_cap = new_cap;
@@ -1021,7 +1045,7 @@ bool ggml_cuda_lmhead_sieve_mul_mat(ggml_backend_cuda_context & ctx,
     if (has_grammar) {
         const size_t n_words = ((size_t) V + 31u) / 32u;
         if (!sc.d_allow_bits || sc.allow_words < n_words) {
-            if (sc.d_allow_bits) cudaFree(sc.d_allow_bits);
+            if (sc.d_allow_bits) { cudaStreamSynchronize(stream); cudaFree(sc.d_allow_bits); }
             CUDA_CHECK(cudaMalloc(&sc.d_allow_bits, n_words * sizeof(uint32_t)));
             sc.allow_words = n_words;
             sc.allow_gen_bits = 0;
@@ -1083,21 +1107,34 @@ void ggml_cuda_lmhead_sieve_evict_range(int device, const void * base, size_t si
     const uintptr_t lo = (uintptr_t) base;
     const uintptr_t hi = lo + size;
     std::lock_guard<std::mutex> lock(g_cuda_sieve_mtx);
-    bool removed_any = false;
+    bool will_remove = false;
+    for (const auto & e : g_cuda_sieve_cache) {
+        const uintptr_t p = (uintptr_t) e->key.data;
+        if (e->key.device == device && p >= lo && p < hi) { will_remove = true; break; }
+    }
+    if (!will_remove) return;
+    cudaSetDevice(device);
+    cudaDeviceSynchronize(); // drain in-flight async kernels before cudaFree!
     bool dev_has_remaining = false;
     for (auto it = g_cuda_sieve_cache.begin(); it != g_cuda_sieve_cache.end(); ) {
         const uintptr_t p = (uintptr_t) (*it)->key.data;
         if ((*it)->key.device == device && p >= lo && p < hi) {
             (*it)->release();
             it = g_cuda_sieve_cache.erase(it);
-            removed_any = true;
         } else {
             if ((*it)->key.device == device) dev_has_remaining = true;
             ++it;
         }
     }
-    if (removed_any && !dev_has_remaining && g_cuda_sieve_scratch.device == device) {
-        g_cuda_sieve_scratch.release();
+    if (!dev_has_remaining) {
+        for (auto it = g_cuda_sieve_scratches.begin(); it != g_cuda_sieve_scratches.end(); ) {
+            if (it->first.device == device) {
+                if (it->second) it->second->release();
+                it = g_cuda_sieve_scratches.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
     if (g_cuda_sieve_cache.empty()) {
         g_cuda_sieve_has_entries.store(false, std::memory_order_release);

@@ -8676,3 +8676,67 @@ struct ggml_lmhead_grammar_allow ggml_lmhead_get_grammar_allow(void) {
     ggml_critical_section_end();
     return out;
 }
+
+#define GGML_KV_MTI_MAX_BLOCKED 128
+
+static struct {
+    uintptr_t start;
+    uintptr_t end;
+} g_kv_mti_blocked[GGML_KV_MTI_MAX_BLOCKED];
+static int g_kv_mti_n_blocked = 0;
+
+void ggml_kv_mti_block_range(const void * base, size_t size) {
+    if (base == NULL || size == 0) {
+        return;
+    }
+    const uintptr_t s = (uintptr_t) base;
+    const uintptr_t e = s + (uintptr_t) size;
+    ggml_critical_section_start();
+    for (int i = 0; i < g_kv_mti_n_blocked; ++i) {
+        if (g_kv_mti_blocked[i].start == s && g_kv_mti_blocked[i].end == e) {
+            ggml_critical_section_end();
+            return;
+        }
+    }
+    if (g_kv_mti_n_blocked < GGML_KV_MTI_MAX_BLOCKED) {
+        g_kv_mti_blocked[g_kv_mti_n_blocked].start = s;
+        g_kv_mti_blocked[g_kv_mti_n_blocked].end   = e;
+        g_kv_mti_n_blocked++;
+    }
+    ggml_critical_section_end();
+}
+
+void ggml_kv_mti_unblock_range(const void * base, size_t size) {
+    if (base == NULL || size == 0) {
+        return;
+    }
+    const uintptr_t s = (uintptr_t) base;
+    const uintptr_t e = s + (uintptr_t) size;
+    ggml_critical_section_start();
+    int w = 0;
+    for (int i = 0; i < g_kv_mti_n_blocked; ++i) {
+        const bool overlaps = (g_kv_mti_blocked[i].start < e) && (g_kv_mti_blocked[i].end > s);
+        if (!overlaps) {
+            g_kv_mti_blocked[w++] = g_kv_mti_blocked[i];
+        }
+    }
+    g_kv_mti_n_blocked = w;
+    ggml_critical_section_end();
+}
+
+bool ggml_kv_mti_is_blocked(const void * ptr) {
+    if (ptr == NULL) {
+        return false;
+    }
+    const uintptr_t p = (uintptr_t) ptr;
+    bool blocked = false;
+    ggml_critical_section_start();
+    for (int i = 0; i < g_kv_mti_n_blocked; ++i) {
+        if (p >= g_kv_mti_blocked[i].start && p < g_kv_mti_blocked[i].end) {
+            blocked = true;
+            break;
+        }
+    }
+    ggml_critical_section_end();
+    return blocked;
+}

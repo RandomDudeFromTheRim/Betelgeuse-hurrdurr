@@ -774,9 +774,9 @@ static void tadc_abstraction_step(llama_sampler_chain * chain, llama_token_data_
             }
         }
         if (top_idx < n) {
-            // Drop top_id cleanly below #2 (capped at -12.0f) so even 99.99% stuck attractors break!
+            // Drop top_id cleanly below #2 (uncapped so even >12-logit ultra-confident attractors break!)
             const float drop = (second_logit > -1e20f)
-                ? std::clamp((top_logit - second_logit) + 0.5f, 1.5f, 12.0f)
+                ? std::max(1.5f, (top_logit - second_logit) + 0.5f)
                 : 1.5f;
             cur_p->data[top_idx].logit -= drop;
             cur_p->sorted = false;
@@ -827,6 +827,7 @@ static void llama_sampler_chain_reset(struct llama_sampler * smpl) {
     chain->tadc_head   = 0;
     chain->tadc_count  = 0;
     chain->tadc_streak = 0;
+    chain->tadc_breaks = 0;
 
     for (auto & smpl : chain->samplers) {
         llama_sampler_reset(smpl.ptr);
@@ -837,6 +838,12 @@ static struct llama_sampler * llama_sampler_chain_clone(const struct llama_sampl
     const auto * chain_src = (const llama_sampler_chain *) smpl->ctx;
 
     auto * result = llama_sampler_chain_init(chain_src->params);
+    auto * chain_dst = (llama_sampler_chain *) result->ctx;
+    std::memcpy(chain_dst->tadc_ring, chain_src->tadc_ring, sizeof(chain_src->tadc_ring));
+    chain_dst->tadc_head   = chain_src->tadc_head;
+    chain_dst->tadc_count  = chain_src->tadc_count;
+    chain_dst->tadc_streak = chain_src->tadc_streak;
+    chain_dst->tadc_breaks = chain_src->tadc_breaks;
 
     for (const auto & smpl : chain_src->samplers) {
         llama_sampler_chain_add(result, llama_sampler_clone(smpl.ptr));

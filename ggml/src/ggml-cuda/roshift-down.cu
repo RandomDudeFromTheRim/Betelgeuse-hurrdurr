@@ -746,6 +746,17 @@ struct RoShiftLayerEntry {
     }
 };
 
+struct RoShiftScratchKey {
+    int          device;
+    cudaStream_t stream;
+    bool operator==(const RoShiftScratchKey & o) const noexcept { return device == o.device && stream == o.stream; }
+};
+struct RoShiftScratchKeyHash {
+    size_t operator()(const RoShiftScratchKey & k) const noexcept {
+        return std::hash<const void *>{}((const void *) k.stream) ^ ((size_t) k.device << 7);
+    }
+};
+
 struct RoShiftScratch {
     int       device    = -1;
     int       max_K     = 0;
@@ -753,8 +764,9 @@ struct RoShiftScratch {
     int32_t  * d_idx    = nullptr;
     float    * d_val    = nullptr;
 
-    bool ensure(int dev, int K) {
+    bool ensure(int dev, cudaStream_t stream, int K) {
         if (d_idx && device == dev && K <= max_K) return true;
+        if (d_idx) { cudaStreamSynchronize(stream); }
         release();
         device = dev;
         max_K  = K;
@@ -788,8 +800,19 @@ struct RoShiftKeyHash {
 static std::mutex g_rs_mutex;
 static std::atomic<bool> g_rs_has_entries{false};
 static std::unordered_map<RoShiftKey, std::unique_ptr<RoShiftLayerEntry>, RoShiftKeyHash> g_rs_cache;
-static RoShiftScratch g_rs_scratch;
+static std::unordered_map<RoShiftScratchKey, std::unique_ptr<RoShiftScratch>, RoShiftScratchKeyHash> g_rs_scratches;
 static std::atomic<bool> g_rs_logged_decode{false};
+
+static RoShiftScratch & get_rs_scratch_locked(int dev, cudaStream_t stream) {
+    const RoShiftScratchKey sk{ dev, stream };
+    auto it = g_rs_scratches.find(sk);
+    if (it != g_rs_scratches.end()) return *it->second;
+    auto sc = std::make_unique<RoShiftScratch>();
+    sc->device = dev;
+    RoShiftScratch & ref = *sc;
+    g_rs_scratches.emplace(sk, std::move(sc));
+    return ref;
+}
 
 static bool decide_use_q6(ggml_type t, RoShiftFmt fmt) {
     if (fmt == RS_FMT_Q4_0) return false;
@@ -834,13 +857,13 @@ static void dispatch_compute_blazy(
     }
 }
 
-static RoShiftLayerEntry * get_or_build_entry(
+static RoShiftLayerEntry * get_or_build_entry_locked(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0,
         const RoShiftConfig & cfg,
+        RoShiftScratch & rs_sc,
         bool is_decode_first) {
     const RoShiftKey key{src0->data, ctx.device};
-    std::lock_guard<std::mutex> lock(g_rs_mutex);
     auto it = g_rs_cache.find(key);
     if (it != g_rs_cache.end()) {
         return it->second->failed ? nullptr : it->second.get();
@@ -885,29 +908,30 @@ static RoShiftLayerEntry * get_or_build_entry(
         return nullptr;
     }
 
+    cudaStream_t stream = ctx.stream();
     if (cudaMalloc(&entry->d_w, w_bytes) != cudaSuccess ||
         cudaMalloc(&entry->d_s, s_bytes) != cudaSuccess ||
         cudaMalloc(&entry->d_mc_h2,  (size_t) entry->K * sizeof(__half2)) != cudaSuccess ||
         cudaMalloc(&entry->d_b_lazy, (size_t) entry->M * sizeof(float)) != cudaSuccess ||
-        !g_rs_scratch.ensure(ctx.device, entry->K)) {
+        !rs_sc.ensure(ctx.device, stream, entry->K)) {
+        entry->release();
         entry->failed = true;
         g_rs_cache.emplace(key, std::move(entry));
         return nullptr;
     }
 
-    cudaStream_t stream = ctx.stream();
-    // Reuse g_rs_scratch.d_val as temporary col_norm_sq accumulator during one-time repack
-    CUDA_CHECK(cudaMemsetAsync(g_rs_scratch.d_val, 0, (size_t) entry->K * sizeof(float), stream));
+    // Reuse per-(device,stream) rs_sc.d_val as temporary col_norm_sq accumulator during one-time repack
+    CUDA_CHECK(cudaMemsetAsync(rs_sc.d_val, 0, (size_t) entry->K * sizeof(float), stream));
     CUDA_CHECK(cudaMemsetAsync(entry->d_b_lazy,    0, (size_t) entry->M * sizeof(float), stream));
 
     if (entry->use_q6) {
         dispatch_repack<true>(src0->type, src0->data, src0->nb[1], entry->M, entry->K,
-                              entry->d_w, entry->d_s, g_rs_scratch.d_val, stream);
+                              entry->d_w, entry->d_s, rs_sc.d_val, stream);
     } else {
         dispatch_repack<false>(src0->type, src0->data, src0->nb[1], entry->M, entry->K,
-                               entry->d_w, entry->d_s, g_rs_scratch.d_val, stream);
+                               entry->d_w, entry->d_s, rs_sc.d_val, stream);
     }
-    k_roshift_sqrt_norm<<<(entry->K + 255) / 256, 256, 0, stream>>>(g_rs_scratch.d_val, entry->d_mc_h2, entry->K);
+    k_roshift_sqrt_norm<<<(entry->K + 255) / 256, 256, 0, stream>>>(rs_sc.d_val, entry->d_mc_h2, entry->K);
 
     if (!cfg.use_shift) {
         entry->calibrated = true;
@@ -934,21 +958,34 @@ void ggml_cuda_roshift_down_evict_range(int device, const void * base, size_t si
     const uintptr_t lo = (uintptr_t) base;
     const uintptr_t hi = lo + size;
     std::lock_guard<std::mutex> lock(g_rs_mutex);
-    bool removed_any = false;
+    bool will_remove = false;
+    for (const auto & kv : g_rs_cache) {
+        const uintptr_t p = (uintptr_t) kv.first.data;
+        if (kv.first.device == device && p >= lo && p < hi) { will_remove = true; break; }
+    }
+    if (!will_remove) return;
+    cudaSetDevice(device);
+    cudaDeviceSynchronize(); // drain in-flight kernels before cudaFree!
     bool dev_has_remaining = false;
     for (auto it = g_rs_cache.begin(); it != g_rs_cache.end(); ) {
         const uintptr_t p = (uintptr_t) it->first.data;
         if (it->first.device == device && p >= lo && p < hi) {
             if (it->second) it->second->release();
             it = g_rs_cache.erase(it);
-            removed_any = true;
         } else {
             if (it->first.device == device) dev_has_remaining = true;
             ++it;
         }
     }
-    if (removed_any && !dev_has_remaining && g_rs_scratch.device == device) {
-        g_rs_scratch.release();
+    if (!dev_has_remaining) {
+        for (auto it = g_rs_scratches.begin(); it != g_rs_scratches.end(); ) {
+            if (it->first.device == device) {
+                if (it->second) it->second->release();
+                it = g_rs_scratches.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
     if (g_rs_cache.empty()) {
         g_rs_has_entries.store(false, std::memory_order_release);
@@ -989,10 +1026,13 @@ bool ggml_cuda_roshift_down_mul_mat(
     if (!roshift_tensor_qualifies(src0, cfg)) return false;
 
     const int64_t n_tokens = src1->ne[1];
-    RoShiftLayerEntry * entry = get_or_build_entry(ctx, src0, cfg, n_tokens == 1);
-    if (!entry) return false;
-
     cudaStream_t stream = ctx.stream();
+    // Hold ONE lock scope across entry lookup, per-(device, stream) scratch ensure, and kernel launch
+    std::lock_guard<std::mutex> lock(g_rs_mutex);
+    RoShiftScratch & rs_sc = get_rs_scratch_locked(ctx.device, stream);
+    RoShiftLayerEntry * entry = get_or_build_entry_locked(ctx, src0, cfg, rs_sc, n_tokens == 1);
+    if (!entry) return false;
+    if (!rs_sc.ensure(ctx.device, stream, entry->K)) return false;
 
     // Prefill path: run online Lazy Shift calibration once, then fall through to dense GEMM
     if (n_tokens > 1) {
@@ -1032,18 +1072,18 @@ bool ggml_cuda_roshift_down_mul_mat(
     k_roshift_select_1blk<<<1, 1024, 0, stream>>>(
             z_ptr, entry->d_mc_h2, entry->d_b_lazy, res_ptr, y_ptr,
             K, M, target_prune, use_shift, split_k > 1,
-            g_rs_scratch.d_idx, g_rs_scratch.d_val, g_rs_scratch.d_nnz);
+            rs_sc.d_idx, rs_sc.d_val, rs_sc.d_nnz);
 
     // 2. Sector-aligned SoA 4x-MLP sparse-column AXPY GEMV (with fused residual epilogue)
     dim3 grid_g(M / RS_TILE_M, split_k);
     if (entry->use_q6) {
         k_roshift_soa_q6_0<<<grid_g, 128, 0, stream>>>(
                 (const RoShiftWeightsQ6_0 *) entry->d_w, entry->d_s, entry->d_b_lazy, res_ptr,
-                g_rs_scratch.d_idx, g_rs_scratch.d_val, g_rs_scratch.d_nnz, y_ptr, K, use_shift);
+                rs_sc.d_idx, rs_sc.d_val, rs_sc.d_nnz, y_ptr, K, use_shift);
     } else {
         k_roshift_soa_q4_0<<<grid_g, 128, 0, stream>>>(
                 (const RoShiftWeightsQ4_0 *) entry->d_w, entry->d_s, entry->d_b_lazy, res_ptr,
-                g_rs_scratch.d_idx, g_rs_scratch.d_val, g_rs_scratch.d_nnz, y_ptr, K, use_shift);
+                rs_sc.d_idx, rs_sc.d_val, rs_sc.d_nnz, y_ptr, K, use_shift);
     }
     return true;
 }

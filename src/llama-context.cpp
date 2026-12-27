@@ -37,6 +37,8 @@
 
 namespace {
 
+std::mutex g_sched_family_mtx;
+
 int bel_env_int(const char * name, int def) {
     const char * v = std::getenv(name);
     return (v && *v) ? std::atoi(v) : def;
@@ -1525,6 +1527,7 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
+    n_outputs_max_explicit = (params.n_outputs_max > 0);
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
@@ -1946,9 +1949,25 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
     sched_sync_family();
-    if (sched_child && ctx_parent) {
-        auto & children = ctx_parent->ctx_children;
-        children.erase(std::remove(children.begin(), children.end(), this), children.end());
+    {
+        std::lock_guard<std::mutex> lock(g_sched_family_mtx);
+        if (sched_child && ctx_parent) {
+            auto & children = ctx_parent->ctx_children;
+            children.erase(std::remove(children.begin(), children.end(), this), children.end());
+            ctx_parent = nullptr;
+            sched_child = false;
+        }
+        if (!ctx_children.empty()) {
+            // Parent destroyed before child(ren): detach live children so they never
+            // dereference a dangling ctx_parent (their ggml_gallocr still owns its shared ref).
+            for (llama_context * child : ctx_children) {
+                if (child) {
+                    child->ctx_parent = nullptr;
+                    child->sched_child = false;
+                }
+            }
+            ctx_children.clear();
+        }
     }
     if (bel_op_prof_level() > 0) {
         bel_op_prof_dump(this);
@@ -2100,18 +2119,47 @@ void llama_context::sched_new(const sched_params & params) {
     }
 
     invalidate_graph_cache(true);
+    sched_sync_family();
 
-    llama_context * parent = (sched == nullptr) ? sched_shared_parent() : nullptr;
-    if (parent != nullptr) {
-        sched.reset(ggml_backend_sched_new_child(parent->sched.get(),
-                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
-        sched_child = true;
-        parent->ctx_children.push_back(this);
+    bool shared_ok = false;
+    {
+        std::lock_guard<std::mutex> lock(g_sched_family_mtx);
+
+        // If this context previously acted as a parent for children, its recreated scheduler will
+        // allocate fresh compute buffers — detach old children cleanly so they don't alias or UAF.
+        if (!ctx_children.empty()) {
+            for (llama_context * child : ctx_children) {
+                if (child) {
+                    child->ctx_parent = nullptr;
+                    child->sched_child = false;
+                }
+            }
+            ctx_children.clear();
+        }
+
+        llama_context * parent = (sched == nullptr) ? sched_shared_parent() : nullptr;
+        if (parent != nullptr) {
+            sched.reset(ggml_backend_sched_new_child(parent->sched.get(),
+                    backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+            sched_child = true;
+            auto & children = parent->ctx_children;
+            if (std::find(children.begin(), children.end(), this) == children.end()) {
+                children.push_back(this);
+            }
+            shared_ok = true;
+        } else {
+            if (sched_child && ctx_parent) {
+                auto & children = ctx_parent->ctx_children;
+                children.erase(std::remove(children.begin(), children.end(), this), children.end());
+            }
+            sched_child = false;
+            sched.reset(ggml_backend_sched_new(
+                    backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+        }
+    }
+    if (shared_ok) {
         LLAMA_LOG_INFO("%s: sharing the compute buffers of the parent context (PR #34202)\n", __func__);
         sched_sync_family();
-    } else {
-        sched.reset(ggml_backend_sched_new(
-                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
     }
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
@@ -2144,19 +2192,26 @@ llama_context * llama_context::sched_shared_parent() const {
 }
 
 void llama_context::sched_sync_family() {
-    if (!sched_child && ctx_children.empty()) {
-        return;
-    }
-    llama_context * root = sched_child ? ctx_parent : this;
-    if (root && root != this && root->sched) {
-        ggml_backend_sched_synchronize(root->sched.get());
-    }
-    if (root) {
-        for (llama_context * child : root->ctx_children) {
-            if (child && child != this && child->sched) {
-                ggml_backend_sched_synchronize(child->sched.get());
+    std::vector<ggml_backend_sched_t> to_sync;
+    {
+        std::lock_guard<std::mutex> lock(g_sched_family_mtx);
+        if (!sched_child && ctx_children.empty()) {
+            return;
+        }
+        llama_context * root = sched_child ? ctx_parent : this;
+        if (root && root != this && root->sched) {
+            to_sync.push_back(root->sched.get());
+        }
+        if (root) {
+            for (llama_context * child : root->ctx_children) {
+                if (child && child != this && child->sched) {
+                    to_sync.push_back(child->sched.get());
+                }
             }
         }
+    }
+    for (ggml_backend_sched_t s : to_sync) {
+        ggml_backend_sched_synchronize(s);
     }
 }
 
@@ -2257,7 +2312,10 @@ void llama_context::sched_reserve() {
     int n_input_tensors_tg = -1;
 
     uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
-    if (reserve_outputs_cap > 0 && !cparams.embeddings && !cparams.training && (uint32_t) reserve_outputs_cap < n_outputs_pp) {
+    const bool allow_outputs_cap = reserve_outputs_auto
+            ? (!n_outputs_max_explicit && !cparams.embeddings && !cparams.training && !llama_model_has_encoder(&model))
+            : (!cparams.embeddings && !cparams.training);
+    if (reserve_outputs_cap > 0 && allow_outputs_cap && (uint32_t) reserve_outputs_cap < n_outputs_pp) {
         const uint32_t orig_out = n_outputs_pp;
         n_outputs_pp = std::max<uint32_t>(n_seqs, (uint32_t) reserve_outputs_cap);
         LLAMA_LOG_INFO("%s: %s capping graph_reserve n_outputs_pp %u -> %u (reclaims ~%.1f MiB logits scratch)\n",
@@ -4508,9 +4566,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
         (                                                                         backend_token_count) * sizeof(llama_token);
 
-    // alloc when more capacity is required, OR shrink when pinned output buffer was spiked (>32 MiB)
-    // by an earlier multi-output batch and steady-state demand is >= 4x smaller.
-    const bool should_shrink = buf_output && prev_size > (32u * 1024u * 1024u) && prev_size >= new_size * 4u;
+    // alloc when more capacity is required, OR shrink when pinned output buffer was spiked (>64 MiB)
+    // by an earlier multi-output batch and steady-state demand is >= 8x smaller (avoids oscillation thrash).
+    const bool should_shrink = buf_output && prev_size > (64u * 1024u * 1024u) && prev_size >= new_size * 8u;
     if (!buf_output || prev_size < new_size || should_shrink) {
         if (buf_output) {
 #ifndef NDEBUG
