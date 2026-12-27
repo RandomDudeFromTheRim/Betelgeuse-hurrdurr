@@ -357,6 +357,8 @@ extern "C" {
     GGML_API ggml_backend_sched_t ggml_backend_sched_new(ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
     // Create a scheduler sharing the compute buffers of `primary` so multiple graph plans can coexist without duplicating VRAM workspaces.
     GGML_API ggml_backend_sched_t ggml_backend_sched_new_shared(ggml_backend_sched_t primary, size_t graph_size);
+    // Create a child scheduler with its own backend handles that shares the compute buffers of `primary` (PR #34202).
+    GGML_API ggml_backend_sched_t ggml_backend_sched_new_child(ggml_backend_sched_t primary, ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
     GGML_API uint64_t             ggml_backend_sched_get_alloc_generation(ggml_backend_sched_t sched);
     GGML_API void                 ggml_backend_sched_free(ggml_backend_sched_t sched);
 

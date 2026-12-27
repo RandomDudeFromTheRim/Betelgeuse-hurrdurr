@@ -41,6 +41,7 @@ struct H264Config {
     int   gop          = 0;      // 0 = static/VBR basis (100% CUDA graph safe)
     int   planes       = 2;      // 2 = BitNest 2-plane POPC, 4 = exact 4-plane LM16
     float vbr_thr      = 0.80f;  // MP3 VBR surprise threshold ||r||/||x|| -> 4-plane POPC + rolling I-Frame! (0 = off)
+    int   chess_curve  = 0;      // Wave 7 T4 Chess Gambit layer-curved VBR (0=flat/zero-typo default, 1=balanced +3%, 2=Queen Sacrifice +11%)
     float target_toks  = 0.0f;   // 1920s ship-steering PID frame-pacer target tok/s (0 = off; e.g. 50.0)
     int   min_layer    = 1;
     int   max_layer    = 9999;
@@ -84,6 +85,10 @@ static const H264Config & get_h264_config() {
         if (const char * s = std::getenv("BEL_H264_VBR_THR")) {
             float t = parse_float_c(s);
             if (t >= 0.0f && t <= 1.0f) c.vbr_thr = t;
+        }
+        if (const char * s = std::getenv("BEL_H264_CHESS_CURVE")) {
+            int cc = std::atoi(s);
+            if (cc >= 0 && cc <= 2) c.chess_curve = cc;
         }
         if (const char * s = std::getenv("BEL_H264_TARGET_TOKS")) {
             float tt = parse_float_c(s);
@@ -1091,6 +1096,7 @@ static H264Scratch g_bn_scratch;
 static std::atomic<bool> g_bn_logged_decode{false};
 static size_t g_bn_total_y_bytes = 0;
 static size_t g_bn_total_q_bytes = 0;
+static int    g_bn_max_layer_seen = 1;
 
 static void dispatch_repack_2plus2(
         ggml_type type, const void * src_data, size_t nb01, int M, int K,
@@ -1146,20 +1152,17 @@ static BitNestEntry * get_or_build_bitnest(
         return it->second->failed ? nullptr : it->second.get();
     }
 
-    // If a layer (such as the final layer blk.N-1 when llama.cpp slices prefill to n_outputs=1)
-    // reaches decode without ever seeing multi-token prefill, keep it native Q4_K!
-    // Preserves final-layer precision AND avoids falling back to slow 4-plane GEMV on every token!
+    // If a layer reaches decode (nt == 1) before seeing a multi-token prefill (e.g. startup warmup
+    // or the final layer blk.N-1 sliced to n_outputs=1), simply stay native Q4_K without poisoning
+    // g_bn_entries so real multi-token prefills after warmup still activate H.264 BitNest!
     if (is_decode_first && cfg.max_B > 0) {
-        auto e = std::make_unique<BitNestEntry>();
-        e->device = ctx.device;
-        e->failed = true;
-        g_bn_entries.emplace(key, std::move(e));
         return nullptr;
     }
 
     auto e = std::make_unique<BitNestEntry>();
     e->device = ctx.device;
     e->layer  = layer;
+    if (layer > g_bn_max_layer_seen) g_bn_max_layer_seen = layer;
     e->group  = group;
     e->K      = (int) w->ne[0];
     e->M      = (int) w->ne[1];
@@ -1479,8 +1482,23 @@ bool ggml_cuda_h264_bitnest_fused_glu(
         }
         d_pid_ptr = g_bn_scratch.d_pid;
     }
-    const float vbr_thr_sq  = (cfg.vbr_thr > 0.0f) ? (cfg.vbr_thr * cfg.vbr_thr) : 0.0f;
-    const float ref_thr     = (cfg.vbr_thr > 0.0f) ? std::min(0.96f, std::max(cfg.vbr_thr + 0.08f, 0.90f)) : 0.0f;
+    // Wave 7 T4 Chess Gambit Layer-Curved VBR: Endgame Rooks (final ~22% layers) are 21x more
+    // sensitive than Middlegame Queens (15..78% depth). Push middle layers aggressively toward
+    // 2-plane Turbo while keeping final Endgame layers crisp in 4-plane!
+    float eff_vbr_thr = cfg.vbr_thr;
+    if (d_pid_ptr == nullptr && cfg.vbr_thr > 0.0f && cfg.chess_curve > 0 && g_bn_max_layer_seen >= 8) {
+        const float u = (float) lg / (float) g_bn_max_layer_seen;
+        if (cfg.chess_curve == 1) {
+            if      (u > 0.78f) eff_vbr_thr = std::max(0.55f, cfg.vbr_thr - 0.12f); // Crisp Endgame Rooks
+            else if (u >= 0.15f) eff_vbr_thr = std::min(0.95f, cfg.vbr_thr + 0.10f); // Fast Middlegame Queens
+        } else if (cfg.chess_curve == 2) {
+            if      (u > 0.78f) eff_vbr_thr = std::max(0.60f, cfg.vbr_thr - 0.10f); // Crisp Endgame Rooks
+            else if (u >= 0.15f) eff_vbr_thr = 0.0f;                                 // Full 2-Plane Queen Sacrifice!
+            else                 eff_vbr_thr = std::min(0.92f, cfg.vbr_thr + 0.06f); // Fast Opening Gambit
+        }
+    }
+    const float vbr_thr_sq  = (eff_vbr_thr > 0.0f) ? (eff_vbr_thr * eff_vbr_thr) : 0.0f;
+    const float ref_thr     = (eff_vbr_thr > 0.0f) ? std::min(0.96f, std::max(eff_vbr_thr + 0.08f, 0.90f)) : 0.0f;
     const float ref_thr_sq  = ref_thr * ref_thr;
 
     k_h264_bitnest_2pl_fused_glu<<<(eg->M + 15) / 16, 256, smem, stream>>>(

@@ -1437,6 +1437,7 @@ llama_context::llama_context(
     cparams.cb_eval_user_data = params.cb_eval_user_data;
 
     cparams.ctx_other = nullptr;
+    ctx_parent        = params.ctx_other;
 
     // TODO: more generic
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
@@ -1944,6 +1945,11 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+    sched_sync_family();
+    if (sched_child && ctx_parent) {
+        auto & children = ctx_parent->ctx_children;
+        children.erase(std::remove(children.begin(), children.end(), this), children.end());
+    }
     if (bel_op_prof_level() > 0) {
         bel_op_prof_dump(this);
     }
@@ -1964,6 +1970,9 @@ llama_context::~llama_context() {
             const size_t size_act = ggml_backend_sched_get_buffer_size(sched.get(), backend);
             if (size_exp == size_act) {
                 LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB, matches expectation of %8.4f MiB\n",
+                    __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
+            } else if ((sched_child || !ctx_children.empty()) && size_act > size_exp) {
+                LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB, shared with parent/child context (expectation %8.4f MiB)\n",
                     __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
             } else {
                 LLAMA_LOG_WARN("%s: %10s compute buffer size of %8.4f MiB, does not match expectation of %8.4f MiB\n",
@@ -2092,14 +2101,63 @@ void llama_context::sched_new(const sched_params & params) {
 
     invalidate_graph_cache(true);
 
-    sched.reset(ggml_backend_sched_new(
-            backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+    llama_context * parent = (sched == nullptr) ? sched_shared_parent() : nullptr;
+    if (parent != nullptr) {
+        sched.reset(ggml_backend_sched_new_child(parent->sched.get(),
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+        sched_child = true;
+        parent->ctx_children.push_back(this);
+        LLAMA_LOG_INFO("%s: sharing the compute buffers of the parent context (PR #34202)\n", __func__);
+        sched_sync_family();
+    } else {
+        sched.reset(ggml_backend_sched_new(
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+    }
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_prefix_callback(sched.get(), sched_copy_prefix);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     sched_params_cur = params;
+}
+
+llama_context * llama_context::sched_shared_parent() const {
+    llama_context * parent = ctx_parent;
+    if (parent == nullptr) {
+        return nullptr;
+    }
+    if (const char * env = std::getenv("LLAMA_SHARE_COMPUTE_BUFFERS"); env && std::atoi(env) == 0) {
+        return nullptr;
+    }
+    bool ok = parent->sched != nullptr &&
+              !cparams.pipeline_parallel && !parent->get_cparams().pipeline_parallel &&
+              parent->backend_ptrs.size() == backend_ptrs.size();
+    for (size_t i = 0; ok && i < backend_ptrs.size(); ++i) {
+        ok = ggml_backend_get_device(backend_ptrs[i]) == ggml_backend_get_device(parent->backend_ptrs[i]) &&
+             backend_buft[i] == parent->backend_buft[i];
+    }
+    if (!ok) {
+        LLAMA_LOG_INFO("%s: parent context uses different backends/bufts, not sharing compute buffers\n", __func__);
+        return nullptr;
+    }
+    return parent;
+}
+
+void llama_context::sched_sync_family() {
+    if (!sched_child && ctx_children.empty()) {
+        return;
+    }
+    llama_context * root = sched_child ? ctx_parent : this;
+    if (root && root != this && root->sched) {
+        ggml_backend_sched_synchronize(root->sched.get());
+    }
+    if (root) {
+        for (llama_context * child : root->ctx_children) {
+            if (child && child != this && child->sched) {
+                ggml_backend_sched_synchronize(child->sched.get());
+            }
+        }
+    }
 }
 
 // Release the large prefill graph, but retain KV, layer taps and sampler state.
@@ -2123,6 +2181,8 @@ void llama_internal_ctx_invalidate_scheduler(llama_context * ctx) {
 }
 
 void llama_context::sched_reserve() {
+    sched_sync_family();
+
     if (!sched_need_reserve) {
         return;
     }
@@ -3224,18 +3284,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gf_cache_slot * slot = &gf_res_cache[n_outputs > 0];
         res = slot->res.get();
         const auto gparams = graph_params(res, ubatch, mctx, gtype, verify);
+        const uint64_t cur_gen = ggml_backend_sched_get_alloc_generation(sched.get());
 
-        if (!graph_reuse_disable && gf_res_cache_active == slot && res->can_reuse(gparams)) {
+        if (!graph_reuse_disable && gf_res_cache_active == slot && res->can_reuse(gparams) && slot->alloc_gen == cur_gen) {
             n_reused++;
         } else {
             if (sched_async_pending) {
                 synchronize();
             }
+            sched_sync_family();
             gf_res_cache_active = slot;
             if (!build_and_alloc_graph(slot, sched.get(), ubatch, gtype, mctx, verify, ret)) {
                 gf_res_cache_active = nullptr;
                 return nullptr;
             }
+            slot->alloc_gen = ggml_backend_sched_get_alloc_generation(sched.get());
         }
     } else {
         const size_t max_slots = gf_res_cache.size();
@@ -3309,6 +3372,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (moe_cache) {
         moe_cache->nemo_begin_ubatch(ubatch.token, ubatch.n_tokens);
     }
+    sched_sync_family();
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (prof_level > 0) {
         if (prof_level == 1) {
@@ -6538,7 +6602,7 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
             ret[buft].compute += backend_buf_exp_size[i];
         }
-    } else {
+    } else if (!sched_child) {
         for (const auto & backend_ptr : backends) {
             ggml_backend_t             backend = backend_ptr.get();
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);

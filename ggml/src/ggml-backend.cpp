@@ -2533,6 +2533,20 @@ ggml_backend_sched_t ggml_backend_sched_new_shared(
         graph_size, primary->n_copies > 1, primary->op_offload, primary);
 }
 
+ggml_backend_sched_t ggml_backend_sched_new_child(
+        ggml_backend_sched_t primary,
+        ggml_backend_t * backends,
+        ggml_backend_buffer_type_t * bufts,
+        int n_backends,
+        size_t graph_size,
+        bool parallel,
+        bool op_offload) {
+    GGML_ASSERT(primary != NULL);
+    return ggml_backend_sched_new_impl(
+        backends, bufts, n_backends,
+        graph_size, parallel, op_offload, primary);
+}
+
 uint64_t ggml_backend_sched_get_alloc_generation(ggml_backend_sched_t sched) {
     return sched ? ggml_gallocr_get_generation(sched->galloc) : 0;
 }

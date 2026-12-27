@@ -480,6 +480,12 @@ private:
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
 
+    // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent (PR #34202)
+    llama_context * sched_shared_parent() const;
+
+    // wait until the parent and sibling contexts sharing the compute buffers are idle
+    void sched_sync_family();
+
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static int sched_copy_prefix(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
@@ -574,6 +580,11 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+
+    // optional parent context (e.g. target of a draft context like DFlash2/MTP/Eagle3)
+    llama_context * ctx_parent = nullptr;
+    bool sched_child = false;
+    std::vector<llama_context *> ctx_children;
 
     sched_params sched_params_cur;
 
