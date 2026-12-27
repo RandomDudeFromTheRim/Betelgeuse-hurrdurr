@@ -760,12 +760,26 @@ static void tadc_abstraction_step(llama_sampler_chain * chain, llama_token_data_
     // Only intervene after 3 consecutive near-identical probability steps (genuine Abstraction loop!)
     if (chain->tadc_streak >= 3) {
         const llama_token top_id = fp.ids[0];
+        float top_logit = -1e30f;
+        float second_logit = -1e30f;
+        size_t top_idx = n;
         for (size_t i = 0; i < n; ++i) {
+            const float lg = cur_p->data[i].logit;
+            if (!std::isfinite(lg)) continue;
             if (cur_p->data[i].id == top_id) {
-                cur_p->data[i].logit -= 1.5f;
-                cur_p->sorted = false;
-                break;
+                top_logit = lg;
+                top_idx = i;
+            } else if (lg > second_logit) {
+                second_logit = lg;
             }
+        }
+        if (top_idx < n) {
+            // Drop top_id cleanly below #2 (capped at -12.0f) so even 99.99% stuck attractors break!
+            const float drop = (second_logit > -1e20f)
+                ? std::clamp((top_logit - second_logit) + 0.5f, 1.5f, 12.0f)
+                : 1.5f;
+            cur_p->data[top_idx].logit -= drop;
+            cur_p->sorted = false;
         }
         chain->tadc_streak = 0;
         chain->tadc_breaks++;
@@ -783,6 +797,7 @@ static void llama_sampler_chain_apply(struct llama_sampler * smpl, llama_token_d
 
     bool is_backend = chain->is_init;
     const bool use_tadc = tadc_abstraction_enabled();
+    bool tadc_ran = false;
     const size_t n_smpl = chain->samplers.size();
 
     for (size_t idx = 0; idx < n_smpl; ++idx) {
@@ -793,9 +808,10 @@ static void llama_sampler_chain_apply(struct llama_sampler * smpl, llama_token_d
 
         is_backend = false;
 
-        // Run TADC Abstraction loop guard right before the final selector (dist/greedy) when cur_p is pruned!
-        if (use_tadc && idx + 1 == n_smpl) {
+        // Run TADC Abstraction loop guard as soon as cur_p is pruned (e.g. post-top_k, BEFORE top_p/min_p collapses a 99.99% loop to size=1!)
+        if (use_tadc && !tadc_ran && cur_p && cur_p->size >= 2 && cur_p->size <= 2048) {
             tadc_abstraction_step(chain, cur_p);
+            tadc_ran = true;
         }
 
         if (s.ptr->iface->apply == nullptr) {
