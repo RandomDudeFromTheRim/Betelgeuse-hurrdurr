@@ -11,6 +11,7 @@
 #include "mmvq.cuh"
 #include "roshift-down.cuh"
 #include "h264-bitnest.cuh"
+#include "kv-captchalogue.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
@@ -313,6 +314,9 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
 static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
                                                 const ggml_tensor * view,
                                                 const ggml_tensor * set_rows) {
+    if (ggml_cuda_kv_captchalogue_enabled()) {
+        return false; // keep set_rows unfused so F16/BF16/F32 KV caches punch Captchalogue cards
+    }
 
     if (rope->op != GGML_OP_ROPE || view->op != GGML_OP_VIEW || set_rows->op != GGML_OP_SET_ROWS) {
         return false;

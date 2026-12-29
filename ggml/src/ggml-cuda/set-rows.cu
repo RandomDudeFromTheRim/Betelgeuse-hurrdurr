@@ -609,10 +609,10 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
 
     if (src0->type == GGML_TYPE_F32) {
-        ggml_cuda_kv_captchalogue_on_set_rows(ctx, src0, src1, dst);
         ggml_tensor mti_src0;
         ggml_cuda_pool_alloc<float> mti_buf(ctx.pool());
         const ggml_tensor * eff_src0 = src0;
+        bool mti_applied = false;
         if (const float * d_kbar = get_or_init_mti_kbar(ctx, src0, src1, dst)) {
             const int64_t D   = src0->ne[0];
             const int64_t nt  = src0->ne[1];
@@ -628,7 +628,11 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             mti_src0.nb[2] = (size_t) tot * sizeof(float);
             mti_src0.nb[3] = (size_t) tot * sizeof(float);
             eff_src0       = &mti_src0;
+            mti_applied    = true;
         }
+        // Punch Captchalogue cards from the effective (post-MTI when active!) K tensor so signs match stored KV!
+        // Note: pass original src0->view_src/src[0] lineage via eff_src0 (mti_src0 copied *src0, preserving view_src/src[]).
+        ggml_cuda_kv_captchalogue_on_set_rows(ctx, eff_src0, src1, dst, mti_applied);
         if (src1->type == GGML_TYPE_I64) {
             set_rows_cuda<float, int64_t>(ctx, eff_src0, src1, dst);
         } else {

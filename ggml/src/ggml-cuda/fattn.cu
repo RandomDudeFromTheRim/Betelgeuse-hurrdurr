@@ -943,9 +943,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     ggml_tensor cap_dst, cap_kv_rows, cap_mask;
     ggml_tensor * eff_dst = dst;
     if (ggml_cuda_kv_captchalogue_prepare(ctx, dst, cap_dst, cap_kv_rows, cap_mask)) {
-        if (ggml_cuda_get_best_fattn_kernel(ctx.device, &cap_dst) != BEST_FATTN_KERNEL_NONE) {
-            eff_dst = &cap_dst;
-        }
+        eff_dst = &cap_dst;
     }
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), eff_dst)) {
         case BEST_FATTN_KERNEL_NONE:
