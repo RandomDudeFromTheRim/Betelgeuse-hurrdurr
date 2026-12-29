@@ -1,5 +1,6 @@
 #include "set-rows.cuh"
 #include "cpy-utils.cuh"
+#include "kv-captchalogue.cuh"
 
 #include <atomic>
 #include <cstdlib>
@@ -608,6 +609,7 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
 
     if (src0->type == GGML_TYPE_F32) {
+        ggml_cuda_kv_captchalogue_on_set_rows(ctx, src0, src1, dst);
         ggml_tensor mti_src0;
         ggml_cuda_pool_alloc<float> mti_buf(ctx.pool());
         const ggml_tensor * eff_src0 = src0;
