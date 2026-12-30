@@ -2978,6 +2978,12 @@ extern "C" {
     GGML_API void                          ggml_threadpool_params_init   (struct ggml_threadpool_params * p, int n_threads);
     GGML_API bool                          ggml_threadpool_params_match  (const struct ggml_threadpool_params * p0, const struct ggml_threadpool_params * p1);
 
+    // Pre-lm_head grammar allow-list registry (sorted unique valid token IDs).
+    // ggml_lmhead_copy_grammar_allow returns 0 if inactive, n_allowed on copy,
+    // or -n_allowed if dst is NULL or dst_cap < n_allowed.
+    GGML_API void    ggml_lmhead_set_grammar_allow (const int32_t * ids, int64_t n_allowed, int64_t vocab_size);
+    GGML_API int64_t ggml_lmhead_copy_grammar_allow(int32_t * dst, int64_t dst_cap, int64_t * out_vocab_size, uint64_t * out_generation);
+
 #ifdef  __cplusplus
 }
 #endif

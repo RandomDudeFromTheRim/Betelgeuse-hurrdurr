@@ -8619,3 +8619,66 @@ bool ggml_threadpool_params_match(const struct ggml_threadpool_params * p0, cons
     if (p0->strict_cpu != p1->strict_cpu ) return false;
     return memcmp(p0->cpumask, p1->cpumask, GGML_MAX_N_THREADS) == 0;
 }
+
+static struct {
+    int32_t * ids;
+    int64_t   capacity;
+    int64_t   n_allowed;
+    int64_t   vocab_size;
+    uint64_t  generation;
+} g_lmhead_grammar_allow = { NULL, 0, 0, 0, 0 };
+
+void ggml_lmhead_set_grammar_allow(const int32_t * ids, int64_t n_allowed, int64_t vocab_size) {
+    ggml_critical_section_start();
+    if (ids == NULL || n_allowed <= 0 || vocab_size <= 0 || n_allowed > vocab_size ||
+        n_allowed > (int64_t) (SIZE_MAX / sizeof(int32_t))) {
+        g_lmhead_grammar_allow.n_allowed  = 0;
+        g_lmhead_grammar_allow.vocab_size = 0;
+        g_lmhead_grammar_allow.generation++;
+        ggml_critical_section_end();
+        return;
+    }
+    if (n_allowed > g_lmhead_grammar_allow.capacity) {
+        int32_t * next = (int32_t *) realloc(g_lmhead_grammar_allow.ids, (size_t) n_allowed * sizeof(int32_t));
+        if (next == NULL) {
+            g_lmhead_grammar_allow.n_allowed  = 0;
+            g_lmhead_grammar_allow.vocab_size = 0;
+            g_lmhead_grammar_allow.generation++;
+            ggml_critical_section_end();
+            return;
+        }
+        g_lmhead_grammar_allow.ids      = next;
+        g_lmhead_grammar_allow.capacity = n_allowed;
+    }
+    memcpy(g_lmhead_grammar_allow.ids, ids, (size_t) n_allowed * sizeof(int32_t));
+    g_lmhead_grammar_allow.n_allowed  = n_allowed;
+    g_lmhead_grammar_allow.vocab_size = vocab_size;
+    g_lmhead_grammar_allow.generation++;
+    ggml_critical_section_end();
+}
+
+int64_t ggml_lmhead_copy_grammar_allow(
+        int32_t *  dst,
+        int64_t    dst_cap,
+        int64_t *  out_vocab_size,
+        uint64_t * out_generation) {
+    ggml_critical_section_start();
+    const int64_t n = g_lmhead_grammar_allow.n_allowed;
+    if (out_vocab_size != NULL) {
+        *out_vocab_size = g_lmhead_grammar_allow.vocab_size;
+    }
+    if (out_generation != NULL) {
+        *out_generation = g_lmhead_grammar_allow.generation;
+    }
+    if (n <= 0 || g_lmhead_grammar_allow.ids == NULL || g_lmhead_grammar_allow.vocab_size <= 0) {
+        ggml_critical_section_end();
+        return 0;
+    }
+    if (dst == NULL || dst_cap < n) {
+        ggml_critical_section_end();
+        return -n;
+    }
+    memcpy(dst, g_lmhead_grammar_allow.ids, (size_t) n * sizeof(int32_t));
+    ggml_critical_section_end();
+    return n;
+}

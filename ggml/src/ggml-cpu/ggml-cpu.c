@@ -14,6 +14,7 @@
 #include "ops.h"
 #include "ggml.h"
 #include "common.h"
+#include "grammar-sieve.h"
 #include "tiled/tiled.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
@@ -1354,6 +1355,11 @@ void ggml_compute_forward_mul_mat(
     const int32_t hint = ggml_get_op_params_i32(dst, 1);
     if (hint == GGML_HINT_SRC0_IS_HADAMARD && !params->use_ref) {
         ggml_compute_forward_fwht(params, dst);
+        return;
+    }
+
+    if (!params->use_ref && ggml_cpu_grammar_sieve_mul_mat(params, dst)) {
+        ggml_compute_forward_mul_mat_scale(params, dst);
         return;
     }
 
