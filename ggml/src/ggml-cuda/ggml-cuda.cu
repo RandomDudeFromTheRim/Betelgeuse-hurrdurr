@@ -74,6 +74,7 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#include "ggml-cuda/kv-simhash.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -1080,6 +1081,7 @@ struct ggml_backend_cuda_buffer_context {
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ggml_cuda_kv_simhash_evict_range(ctx->device, ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 

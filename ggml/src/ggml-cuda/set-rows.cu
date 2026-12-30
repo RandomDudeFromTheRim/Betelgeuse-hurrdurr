@@ -1,5 +1,6 @@
 #include "set-rows.cuh"
 #include "cpy-utils.cuh"
+#include "kv-simhash.cuh"
 
 typedef void (*set_rows_kernel_t)(const char * src, char * dst);
 
@@ -400,6 +401,7 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
 
     if (src0->type == GGML_TYPE_F32) {
+        ggml_cuda_kv_simhash_on_set_rows(ctx, src0, src1, dst);
         if (src1->type == GGML_TYPE_I64) {
             set_rows_cuda<float, int64_t>(ctx, src0, src1, dst);
         } else {

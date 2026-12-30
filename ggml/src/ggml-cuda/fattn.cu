@@ -4,6 +4,7 @@
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
+#include "kv-simhash.cuh"
 
 #if !defined(GGML_USE_MUSA)
 
@@ -939,23 +940,28 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
-    switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+    ggml_tensor simhash_dst, simhash_kv_rows, simhash_mask;
+    ggml_tensor * eff_dst = dst;
+    if (ggml_cuda_kv_simhash_prepare(ctx, dst, simhash_dst, simhash_kv_rows, simhash_mask)) {
+        eff_dst = &simhash_dst;
+    }
+    switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), eff_dst)) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
-            ggml_cuda_flash_attn_ext_tile(ctx, dst);
+            ggml_cuda_flash_attn_ext_tile(ctx, eff_dst);
             break;
         case BEST_FATTN_KERNEL_VEC:
-            ggml_cuda_flash_attn_ext_vec(ctx, dst);
+            ggml_cuda_flash_attn_ext_vec(ctx, eff_dst);
             break;
         case BEST_FATTN_KERNEL_VEC_ROWS: {
-            ggml_tensor canonical = *dst;
+            ggml_tensor canonical = *eff_dst;
             ggml_set_op_params_i32(&canonical, FATTN_CANONICAL_ROWS_PARAM, 1);
             ggml_cuda_flash_attn_ext_vec(ctx, &canonical);
             break;
         }
         case BEST_FATTN_KERNEL_MMA_F16:
-            ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+            ggml_cuda_flash_attn_ext_mma_f16(ctx, eff_dst);
             break;
     }
 }
