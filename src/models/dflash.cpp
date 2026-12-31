@@ -558,6 +558,29 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     auto * output = get_lm_head(*this, model);
+    // Opt-in truncated target lm_head reuse for selector-only DFlash2 (100% lossless since target verifies full vocab).
+    if (!model.d2t && model.dflash_selector_hidden != nullptr && cparams.embeddings_nextn && n_outputs == 0 &&
+            output != nullptr && output->ne[2] == 1 && output->ne[3] == 1 &&
+            get_weight_scale(output) == nullptr && get_input_scale(output) == nullptr &&
+            (!hdmd || hdmd->rot.count(output) == 0) &&
+            (!cparams.ctx_other || llama_get_model(cparams.ctx_other)->hdmd.rot.count(output) == 0) &&
+            (!loras || loras->empty())) {
+        static const int64_t vocab_cap = []() -> int64_t {
+            const char * s = std::getenv("BEL_DFLASH_VOCAB_CAP");
+            if (!s || !*s) {
+                return 0;
+            }
+            const long long v = std::atoll(s);
+            return v >= 4096 ? (int64_t) v : 0;
+        }();
+        const int64_t n_vocab = (int64_t) model.vocab.n_tokens();
+        if (vocab_cap > 0 && vocab_cap < n_vocab && vocab_cap < output->ne[1]) {
+            const int64_t v_aligned = (vocab_cap / 64) * 64;
+            if (v_aligned >= 4096) {
+                output = ggml_view_2d(ctx0, output, output->ne[0], v_aligned, output->nb[1], 0);
+            }
+        }
+    }
     cur = build_lora_mm(output, cur);
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary

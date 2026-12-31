@@ -91,6 +91,27 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
     }
 }
 
+// Pairwise butterfly warp reduction of N rows in ascending distance order (1, 2, 4, ... < width).
+// Cuts shuffles from 5*N to ~N+4 and places row r's full warp sum into v[0] of lane r (0 <= r < N).
+template <int N, int Dist, int width>
+static __device__ __forceinline__ void mmvq_warp_reduce_rows(float * v, const int lane) {
+    if constexpr (Dist < width) {
+        const bool up = (lane & Dist) != 0;
+#pragma unroll
+        for (int m = 0; m < N / 2; ++m) {
+            const float a     = v[2 * m];
+            const float b     = v[2 * m + 1];
+            const float mine  = up ? b : a;
+            const float other = up ? a : b;
+            v[m] = mine + ggml_cuda_shfl_xor(other, Dist, width);
+        }
+        if constexpr (N % 2 == 1) {
+            v[N / 2] = v[N - 1] + ggml_cuda_shfl_xor(v[N - 1], Dist, width);
+        }
+        mmvq_warp_reduce_rows<(N + 1) / 2, Dist * 2, width>(v, lane);
+    }
+}
+
 enum mmvq_parameter_table_id {
     MMVQ_PARAMETERS_GENERIC = 0,
     MMVQ_PARAMETERS_PASCAL_DP4A,
@@ -934,48 +955,48 @@ static __global__ void mul_mat_vec_q(
                     }
                 }
             }
+        }
 
-            tmp[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[j][i]) : warp_reduce_sum<warp_size>(tmp[j][i]);
+        mmvq_warp_reduce_rows<rows_per_cuda_block, 1, warp_size>(tmp[j], (int) threadIdx.x);
+        if constexpr (has_fusion) {
+            if (use_gate) {
+                mmvq_warp_reduce_rows<rows_per_cuda_block, 1, warp_size>(tmp_gate[j], (int) threadIdx.x);
+            }
+        }
+
+        if (threadIdx.x < rows_per_cuda_block && (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
+            float result = tmp[j][0];
             if constexpr (has_fusion) {
+                if constexpr (type == GGML_TYPE_NVFP4) {
+                    result *= x_scales;
+                }
+                result += x_biases[j];
                 if (use_gate) {
-                    tmp_gate[j][i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp_gate[j][i]) : warp_reduce_sum<warp_size>(tmp_gate[j][i]);
-                }
-            }
-
-            if (threadIdx.x == i && (rows_per_cuda_block == 1 || uint32_t(row0 + i) < stride_col_dst)) {
-                float result = tmp[j][i];
-                if constexpr (has_fusion) {
+                    float gate_value = tmp_gate[j][0];
                     if constexpr (type == GGML_TYPE_NVFP4) {
-                        result *= x_scales;
+                        gate_value *= gate_scales;
                     }
-                    result += x_biases[j];
-                    if (use_gate) {
-                        float gate_value = tmp_gate[j][i];
-                        if constexpr (type == GGML_TYPE_NVFP4) {
-                            gate_value *= gate_scales;
-                        }
-                        gate_value += gate_biases[j];
-                        switch (active_glu) {
-                            case GGML_GLU_OP_SWIGLU:
-                                result *= ggml_cuda_op_silu_single(gate_value);
-                                break;
-                            case GGML_GLU_OP_GEGLU:
-                                result *= ggml_cuda_op_gelu_single(gate_value);
-                                break;
-                            case GGML_GLU_OP_SWIGLU_OAI:
-                                result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
-                                break;
-                            case GGML_GLU_OP_SWIGLU_CLAMP:
-                                result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit);
-                                break;
-                            default:
-                                result = result * gate_value;
-                                break;
-                        }
+                    gate_value += gate_biases[j];
+                    switch (active_glu) {
+                        case GGML_GLU_OP_SWIGLU:
+                            result *= ggml_cuda_op_silu_single(gate_value);
+                            break;
+                        case GGML_GLU_OP_GEGLU:
+                            result *= ggml_cuda_op_gelu_single(gate_value);
+                            break;
+                        case GGML_GLU_OP_SWIGLU_OAI:
+                            result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
+                            break;
+                        case GGML_GLU_OP_SWIGLU_CLAMP:
+                            result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit);
+                            break;
+                        default:
+                            result = result * gate_value;
+                            break;
                     }
                 }
-                dst[j*stride_col_dst + i] = result;
             }
+            dst[j*stride_col_dst + threadIdx.x] = result;
         }
     }
 
@@ -1089,20 +1110,17 @@ static __global__ void mul_mat_vec_q_moe(
 
     ggml_cuda_pdl_lc();
 
-    // Warp-level reduction only - no shared memory needed
-#pragma unroll
-    for (int i = 0; i < c_rows_per_block; ++i) {
-        tmp[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[i]) : warp_reduce_sum<warp_size>(tmp[i]);
-        if constexpr (has_fusion) {
-            if (use_gate) {
-                tmp_gate[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp_gate[i]) : warp_reduce_sum<warp_size>(tmp_gate[i]);
-            }
+    // Warp-level pairwise butterfly reduction - no shared memory or dynamic array indexing needed
+    mmvq_warp_reduce_rows<c_rows_per_block, 1, warp_size>(tmp, (int) threadIdx.x);
+    if constexpr (has_fusion) {
+        if (use_gate) {
+            mmvq_warp_reduce_rows<c_rows_per_block, 1, warp_size>(tmp_gate, (int) threadIdx.x);
         }
     }
 
     // Write results
     if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
-        float result = tmp[threadIdx.x];
+        float result = tmp[0];
         if constexpr (has_fusion) {
             const uint32_t bias_idx = channel_x*stride_channel_dst + row0 + threadIdx.x;
 
@@ -1115,7 +1133,7 @@ static __global__ void mul_mat_vec_q_moe(
                 result += x_bias[bias_idx];
             }
             if (use_gate) {
-                float gate_value = tmp_gate[threadIdx.x];
+                float gate_value = tmp_gate[0];
                 if constexpr (type == GGML_TYPE_NVFP4) {
                     if (gate_scale) {
                         gate_value *= gate_scale[channel_x];
@@ -1287,18 +1305,15 @@ static __global__ void mul_mat_vec_q_moe_sparse(
             }
         }
 
-#pragma unroll
-        for (int i = 0; i < c_rows_per_block; ++i) {
-            tmp[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[i]) : warp_reduce_sum<warp_size>(tmp[i]);
-            if constexpr (has_fusion) {
-                if (use_gate) {
-                    tmp_gate[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp_gate[i]) : warp_reduce_sum<warp_size>(tmp_gate[i]);
-                }
+        mmvq_warp_reduce_rows<c_rows_per_block, 1, warp_size>(tmp, (int) threadIdx.x);
+        if constexpr (has_fusion) {
+            if (use_gate) {
+                mmvq_warp_reduce_rows<c_rows_per_block, 1, warp_size>(tmp_gate, (int) threadIdx.x);
             }
         }
 
         if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
-            float result = tmp[threadIdx.x];
+            float result = tmp[0];
             if constexpr (has_fusion) {
                 const uint32_t bias_idx = channel_x*stride_channel_dst + row0 + threadIdx.x;
                 if constexpr (type == GGML_TYPE_NVFP4) {
@@ -1310,7 +1325,7 @@ static __global__ void mul_mat_vec_q_moe_sparse(
                     result += x_bias[bias_idx];
                 }
                 if (use_gate) {
-                    float gate_value = tmp_gate[threadIdx.x];
+                    float gate_value = tmp_gate[0];
                     if constexpr (type == GGML_TYPE_NVFP4) {
                         if (gate_scale) {
                             gate_value *= gate_scale[channel_x];

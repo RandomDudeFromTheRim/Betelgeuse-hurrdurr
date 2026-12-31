@@ -76,7 +76,8 @@ struct moe_cache_lru {
     std::vector<int64_t> seed_until;         // [n_layer*n_expert], -1 = unseeded
     std::vector<int32_t> pf_count;           // [n_layer*n_expert] prefill-appearance count
 
-    std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if selected in current plan()
+    std::vector<uint32_t> seen;      // [n_expert] seen[e] == seen_gen if selected in current plan()
+    std::vector<uint16_t> seen_mult; // [n_expert] token multiplicity of expert e in current plan()
     uint32_t seen_gen = 0;
     std::vector<int32_t>  uniq;
     std::vector<int32_t>  misses;
@@ -374,6 +375,7 @@ struct moe_cache_lru {
         pf_count.assign((size_t) n_layer*n_expert, 0);
         clock.assign(n_layer, 0);
         seen.assign(n_expert, 0);
+        seen_mult.assign(n_expert, 0);
         s3_reset_dynamic();
     }
 
@@ -579,8 +581,11 @@ struct moe_cache_lru {
         for (size_t i = 0; i < n_ids; ++i) {
             GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
             if (seen[ids[i]] != seen_gen) {
-                seen[ids[i]] = seen_gen;
+                seen[ids[i]]      = seen_gen;
+                seen_mult[ids[i]] = 1;
                 uniq.push_back(ids[i]);
+            } else if (seen_mult[ids[i]] < UINT16_MAX) {
+                seen_mult[ids[i]]++;
             }
         }
         if (uniq.size() > (size_t) n_slots) {
@@ -629,6 +634,10 @@ struct moe_cache_lru {
         const size_t n_c = std::min(n_cpu(misses.size()), misses.size());
         if (n_c > 0) {
             std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
+                // Route single/low-multiplicity misses to CPU and high-multiplicity misses to GPU DMA.
+                if (seen_mult[a] != seen_mult[b]) {
+                    return seen_mult[a] < seen_mult[b];
+                }
                 const float crf_a = crf[make_key(il, a)];
                 const float crf_b = crf[make_key(il, b)];
                 return crf_a != crf_b ? crf_a < crf_b : a < b;
