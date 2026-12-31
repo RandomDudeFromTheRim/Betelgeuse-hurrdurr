@@ -76,9 +76,11 @@ struct moe_cache_lru {
     std::vector<int64_t> seed_until;         // [n_layer*n_expert], -1 = unseeded
     std::vector<int32_t> pf_count;           // [n_layer*n_expert] prefill-appearance count
 
-    std::vector<uint32_t> seen;      // [n_expert] seen[e] == seen_gen if selected in current plan()
-    std::vector<uint16_t> seen_mult; // [n_expert] token multiplicity of expert e in current plan()
+    std::vector<uint32_t> seen;          // [n_expert] seen[e] == seen_gen if selected in current plan()
+    std::vector<uint16_t> seen_mult;     // [n_expert] token multiplicity of expert e in current plan()
+    std::vector<uint8_t>  seen_min_rank; // [n_expert] minimum weight rank across tokens in current plan()
     uint32_t seen_gen = 0;
+    uint64_t tail_skip_drops = 0;
     std::vector<int32_t>  uniq;
     std::vector<int32_t>  misses;
     std::vector<uint64_t> token_zero;
@@ -376,6 +378,8 @@ struct moe_cache_lru {
         clock.assign(n_layer, 0);
         seen.assign(n_expert, 0);
         seen_mult.assign(n_expert, 0);
+        seen_min_rank.assign(n_expert, 255);
+        tail_skip_drops = 0;
         s3_reset_dynamic();
     }
 
@@ -567,7 +571,7 @@ struct moe_cache_lru {
 
     template <typename F>
     bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
-            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
+            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit, int32_t tail_skip_rank = 0) {
         seed_active_now = seed_protect && n_tokens == 1;
         fills.clear();
         cpu.clear();
@@ -580,12 +584,19 @@ struct moe_cache_lru {
         uniq.clear();
         for (size_t i = 0; i < n_ids; ++i) {
             GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
+            const uint8_t rk = n_used > 0 ? (uint8_t) std::min<int32_t>(255, (int32_t) (i % (size_t) n_used)) : 0;
             if (seen[ids[i]] != seen_gen) {
-                seen[ids[i]]      = seen_gen;
-                seen_mult[ids[i]] = 1;
+                seen[ids[i]]          = seen_gen;
+                seen_mult[ids[i]]     = 1;
+                seen_min_rank[ids[i]] = rk;
                 uniq.push_back(ids[i]);
-            } else if (seen_mult[ids[i]] < UINT16_MAX) {
-                seen_mult[ids[i]]++;
+            } else {
+                if (seen_mult[ids[i]] < UINT16_MAX) {
+                    seen_mult[ids[i]]++;
+                }
+                if (rk < seen_min_rank[ids[i]]) {
+                    seen_min_rank[ids[i]] = rk;
+                }
             }
         }
         if (uniq.size() > (size_t) n_slots) {
@@ -631,6 +642,59 @@ struct moe_cache_lru {
             return false;
         }
 
+        const bool do_tail_skip = tail_skip_rank > 0 && tail_skip_rank < n_used &&
+                                  n_tokens > 0 && n_tokens <= 16 && n_zero > 0 && n_filled == n_slots;
+        bool token_zero_init = false;
+        auto assign_zero_slot = [&](int32_t e) -> int32_t {
+            if (!token_zero_init) {
+                GGML_ASSERT((size_t) n_tokens*n_used == n_ids);
+                token_zero.assign(n_tokens, 0);
+                token_zero_init = true;
+            }
+            uint64_t used = 0;
+            for (int64_t it = 0; it < n_tokens; ++it) {
+                for (int32_t k = 0; k < n_used; ++k) {
+                    if (ids[it*n_used + k] == e) {
+                        used |= token_zero[it];
+                    }
+                }
+            }
+            int32_t z = 0;
+            while (z < 64 && (used >> z & 1)) {
+                z++;
+            }
+            if (z >= n_zero) {
+                return -1;
+            }
+            for (int64_t it = 0; it < n_tokens; ++it) {
+                for (int32_t k = 0; k < n_used; ++k) {
+                    if (ids[it*n_used + k] == e) {
+                        token_zero[it] |= 1ull << z;
+                    }
+                }
+            }
+            return z;
+        };
+
+        // Opt-in cross-window guarded cold-miss tail expert drop (Basalt route_tail_skip):
+        // drop uncached expert e only if EVERY token in the verify window placed e at rank >= tail_skip_rank.
+        if (do_tail_skip && !misses.empty()) {
+            size_t kept = 0;
+            for (size_t i = 0; i < misses.size(); ++i) {
+                const int32_t e = misses[i];
+                if ((int32_t) seen_min_rank[e] >= tail_skip_rank) {
+                    const int32_t z = assign_zero_slot(e);
+                    if (z >= 0) {
+                        slots[e] = n_slots + z;
+                        tail_skip_drops++;
+                        continue;
+                    }
+                }
+                misses[kept++] = e;
+            }
+            misses.resize(kept);
+        }
+
         const size_t n_c = std::min(n_cpu(misses.size()), misses.size());
         if (n_c > 0) {
             std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
@@ -642,33 +706,13 @@ struct moe_cache_lru {
                 const float crf_b = crf[make_key(il, b)];
                 return crf_a != crf_b ? crf_a < crf_b : a < b;
             });
-            GGML_ASSERT((size_t) n_tokens*n_used == n_ids);
-            token_zero.assign(n_tokens, 0);
             size_t n_keep = n_c;
             for (size_t i = 0; i < n_keep; ) {
                 const int32_t e = misses[i];
-                uint64_t used = 0;
-                for (int64_t it = 0; it < n_tokens; ++it) {
-                    for (int32_t k = 0; k < n_used; ++k) {
-                        if (ids[it*n_used + k] == e) {
-                            used |= token_zero[it];
-                        }
-                    }
-                }
-                int32_t z = 0;
-                while (z < 64 && (used >> z & 1)) {
-                    z++;
-                }
-                if (z >= n_zero) {
+                const int32_t z = assign_zero_slot(e);
+                if (z < 0) {
                     std::swap(misses[i], misses[--n_keep]);
                     continue;
-                }
-                for (int64_t it = 0; it < n_tokens; ++it) {
-                    for (int32_t k = 0; k < n_used; ++k) {
-                        if (ids[it*n_used + k] == e) {
-                            token_zero[it] |= 1ull << z;
-                        }
-                    }
                 }
                 slots[e] = n_slots + z;
                 cpu.push_back({ e, n_slots + z });

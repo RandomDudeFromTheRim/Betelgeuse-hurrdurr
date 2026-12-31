@@ -767,6 +767,7 @@ struct llama_moe_cache::impl {
     float    cpu_share = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
     int32_t  n_zero    = 0; // zero slots per group
+    int32_t  tail_skip_rank = 0; // opt-in BEL_MOE_TAIL_SKIP_RANK (0=off)
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
@@ -994,9 +995,24 @@ struct llama_moe_cache::impl {
             split_banks = false; // One slot space for both mappings.
         }
 
-        // with misses on the CPU, the n_zero slots after the cached ones stay zero: the device computes these misses as zero
+        if (const char * env_ts = getenv("BEL_MOE_TAIL_SKIP_RANK"); env_ts != nullptr && *env_ts != '\0') {
+            const int v = std::atoi(env_ts);
+            if (v > 0 && v < n_expert_used) {
+                if (vmm_page) {
+                    LLAMA_LOG_WARN("llama_moe_cache: BEL_MOE_TAIL_SKIP_RANK=%d is disabled when BEL_EXPERT_VMM=1 is active\n", v);
+                } else {
+                    tail_skip_rank = v;
+                    LLAMA_LOG_INFO("llama_moe_cache: opt-in cold-miss tail-skip enabled (rank >= %d of %d, cross-window guarded)\n",
+                            tail_skip_rank, n_expert_used);
+                }
+            } else if (v != 0) {
+                LLAMA_LOG_WARN("llama_moe_cache: ignoring out-of-range BEL_MOE_TAIL_SKIP_RANK=%s (valid: 1..%d)\n",
+                        env_ts, std::max<int32_t>(1, n_expert_used - 1));
+            }
+        }
+        // with misses on the CPU or opt-in tail-skip, the n_zero slots after the cached ones stay zero: the device computes them as zero
         // one extra slot at the end, CUDA MMQ can read past the last expert
-        n_zero = cpu_share > 0.0f ? std::min<int32_t>(n_expert_used, 64) : 0;
+        n_zero = (cpu_share > 0.0f || tail_skip_rank > 0) ? std::min<int32_t>(n_expert_used, 64) : 0;
         auto alloc_perm_size = [&](const group & g) {
             if (!split_banks) return size_t(0);
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
@@ -1165,7 +1181,7 @@ struct llama_moe_cache::impl {
                 n_tensors[g.id] += g.layers.size(); // permanent GPU slot maps
                 n_tensors_dyn[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size());
             }
-            n_tensors_host  += g.layers.size()*(n_zero > 0 ? 4 : 2); // slot maps, fill map, and CPU map
+            n_tensors_host  += g.layers.size()*(cpu_share > 0.0f ? 4 : 2); // slot maps, fill map, and CPU map
         }
         if (n_tensors_host == 0) {
             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
@@ -1298,7 +1314,7 @@ struct llama_moe_cache::impl {
                 ggml_format_name(l.slot_map_fill, "moe_cache.slot_map_fill-%d", il);
                 layer_of_fill[l.slot_map_fill] = il;
                 buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map_fill), alignment_host);
-                if (n_zero > 0) {
+                if (cpu_share > 0.0f) {
                     l.slot_map_cpu = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     ggml_format_name(l.slot_map_cpu, "moe_cache.slot_map_cpu-%d", il);
                     layer_of[l.slot_map_cpu] = { il, true };
@@ -2671,7 +2687,7 @@ struct llama_moe_cache::impl {
             nemo_old_keys = g.lru.key_of;
         }
         size_t n_hit = 0;
-        if (!g.lru.plan(il, ids_ptr, (size_t) n_elem, n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+        if (!g.lru.plan(il, ids_ptr, (size_t) n_elem, n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit, tail_skip_rank)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         const uint64_t nemo_t_plan = nemo_obs ? now_ns() : 0;
